@@ -1,0 +1,131 @@
+package com.shixu.minibrowser
+
+import android.content.Context
+import android.net.Uri
+import android.webkit.MimeTypeMap
+import android.webkit.WebResourceResponse
+import java.io.BufferedInputStream
+import java.io.File
+import java.io.InputStream
+import java.util.UUID
+import java.util.zip.ZipInputStream
+
+internal class LocalSites(private val root: File) {
+    constructor(context: Context) : this(File(context.filesDir, "local_sites"))
+    private val hostPattern = Regex("[0-9a-f-]{36}(?:\\.mal|-mal)\\.invalid")
+    data class Imported(val folder: File, val entries: List<String>) {
+        fun url(entry: String): String = Uri.Builder().scheme("https")
+            .authority(folder.name + "-mal.invalid").path("/" + entry).build().toString()
+    }
+
+    fun import(input: InputStream, name: String, progress: (Long) -> Unit = {}): Imported {
+        val folder = File(root, UUID.randomUUID().toString())
+        check(folder.mkdirs())
+        val htmlEntries = mutableListOf<String>()
+        var bytes = 0L
+        val buffer = ByteArray(64 * 1024)
+        var nextReport = 0L
+        fun checkpoint() {
+            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("导入已取消")
+            if (bytes >= nextReport) {
+                require(folder.usableSpace > 32L * 1024 * 1024) { "手机可用空间不足，请至少预留 32 MB" }
+                nextReport = bytes + 4L * 1024 * 1024
+                progress(bytes)
+            }
+        }
+        fun copy(stream: InputStream, target: File) {
+            check(target.parentFile!!.mkdirs() || target.parentFile!!.isDirectory)
+            check(target.createNewFile()) { "压缩包包含重复文件" }
+            if (target.extension.equals("html", true) || target.extension.equals("htm", true)) {
+                val path = target.relativeTo(folder).invariantSeparatorsPath
+                if (!path.startsWith("__MACOSX/")) htmlEntries.add(path)
+            }
+            target.outputStream().buffered().use { out ->
+                checkpoint()
+                while (true) {
+                    val n = stream.read(buffer)
+                    if (n < 0) break
+                    bytes += n
+                    require(bytes <= 1024L * 1024 * 1024) { "单次导入上限为 1 GB" }
+                    checkpoint()
+                    out.write(buffer, 0, n)
+                }
+            }
+        }
+        try {
+            BufferedInputStream(input).use { stream ->
+                stream.mark(4)
+                val zip = stream.read() == 0x50 && stream.read() == 0x4b
+                stream.reset()
+                if (zip) ZipInputStream(stream).use { archive ->
+                    var count = 0
+                    while (true) {
+                        val entry = archive.nextEntry ?: break
+                        require(++count <= 8192) { "压缩包文件数过多" }
+                        val path = entry.name.replace('\\', '/')
+                        require(path.length <= 2048 && path.count { it == '/' } <= 64) { "文件夹层级或名称过长" }
+                        require(!path.startsWith("/") && ".." !in path.split('/')) { "文件路径无效" }
+                        val target = File(folder, path).canonicalFile
+                        require(target.path.startsWith(folder.canonicalPath + File.separator))
+                        if (!entry.isDirectory) copy(archive, target)
+                    }
+                } else {
+                    stream.mark(4096)
+                    val sniff = ByteArray(4096)
+                    val count = stream.read(sniff)
+                    stream.reset()
+                    val fragment = String(sniff, 0, maxOf(count, 0), Charsets.UTF_8)
+                    require(name.endsWith(".html", true) || name.endsWith(".htm", true) ||
+                        listOf("<html", "<!doctype html", "<head", "<title").any { fragment.contains(it, true) }) { "请选择 HTML 或 ZIP 文件" }
+                    copy(stream, File(folder, "index.html"))
+                }
+            }
+            val entries = htmlEntries.sortedWith(compareBy<String> { !it.substringAfterLast('/').equals("index.html", true) }.thenBy { it.length }).toList()
+            require(entries.isNotEmpty()) { "没有找到 HTML 入口" }
+            return Imported(folder, entries)
+        } catch (error: Exception) {
+            folder.deleteRecursively()
+            throw error
+        }
+    }
+
+    fun exportFolder(id: String, output: java.io.OutputStream) {
+        require(UUID.fromString(id).toString() == id)
+        val folder = File(root, id)
+        require(folder.isDirectory) { "本地网页文件不存在" }
+        val buffer = ByteArray(64 * 1024)
+        java.util.zip.ZipOutputStream(output.buffered()).use { zip ->
+            zip.setLevel(java.util.zip.Deflater.BEST_SPEED)
+            folder.walkTopDown().filter { it.isFile }.forEach { file ->
+                zip.putNextEntry(java.util.zip.ZipEntry(file.relativeTo(folder).invariantSeparatorsPath))
+                file.inputStream().use { input ->
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        zip.write(buffer, 0, count)
+                    }
+                }
+                zip.closeEntry()
+            }
+        }
+    }
+
+    fun response(uri: Uri): WebResourceResponse? {
+        val host = uri.host ?: return null
+        if (!hostPattern.matches(host)) return null
+        fun missing() = WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), null)
+        val folder = File(root, host.substringBefore('.').removeSuffix("-mal"))
+        val file = File(folder, uri.path.orEmpty().trimStart('/')).canonicalFile
+        if (!file.path.startsWith(folder.canonicalPath + File.separator) || !file.isFile) return missing()
+        val mime = when (file.extension.lowercase()) {
+            "js", "mjs" -> "application/javascript"
+            "css" -> "text/css"
+            "html", "htm" -> "text/html"
+            "json", "webmanifest" -> "application/json"
+            "wasm" -> "application/wasm"
+            "svg" -> "image/svg+xml"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
+        }
+        return runCatching { WebResourceResponse(mime, null, file.inputStream()) }.getOrElse { missing() }
+    }
+}
