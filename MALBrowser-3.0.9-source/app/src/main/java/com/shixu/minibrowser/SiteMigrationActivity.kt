@@ -28,9 +28,13 @@ import com.shixu.minibrowser.backup.SiteMigrationArchive
 import com.shixu.minibrowser.data.BrowserDatabase
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import javax.crypto.AEADBadTagException
 
 class SiteMigrationActivity : AppCompatActivity() {
@@ -47,7 +51,9 @@ class SiteMigrationActivity : AppCompatActivity() {
     private lateinit var listContainer: LinearLayout
     private lateinit var riskAccepted: CheckBox
     private lateinit var exportButton: Button
+    private lateinit var directMigrationButton: Button
     private lateinit var importButton: Button
+    private lateinit var activateButton: Button
     private lateinit var selectAllButton: Button
     private lateinit var clearSelectionButton: Button
     private lateinit var hiddenWebView: WebView
@@ -58,6 +64,7 @@ class SiteMigrationActivity : AppCompatActivity() {
     private var pendingExportPassword: CharArray? = null
     private var capturePassword: CharArray? = null
     private var captureOutputUri: Uri? = null
+    private var directMigration = false
     private var exportingUrls: Set<String> = emptySet()
     private var captureUrls: List<String> = emptyList()
     private var captureIndex = 0
@@ -168,7 +175,7 @@ class SiteMigrationActivity : AppCompatActivity() {
             14
         ))
         content.addView(label(
-            "迁移的风险：旧 WebView 与 Chromium 使用相互独立的网站数据目录。向导只能尝试读取页面脚本可访问的 Cookie 和 localStorage。HttpOnly 登录 Cookie、IndexedDB、sessionStorage、Service Worker、Cache Storage、密码管理器和 Passkey 不会完整迁移；部分网站仍可能要求重新登录。读取到 Cookie 不等于登录一定能保住。",
+            "迁移的风险：旧 WebView 与 Chromium 使用相互独立的网站数据目录。向导只能尝试读取页面脚本可访问的 Cookie 和 localStorage。HttpOnly 登录 Cookie、IndexedDB、sessionStorage、Service Worker、Cache Storage、密码管理器和 Passkey 不会完整迁移；Cookie 的 Domain、Path、SameSite、Secure 和有效期等属性也无法完整保留，部分网站仍可能要求重新登录。读取到 Cookie 不等于登录一定能保住。",
             13,
             warning = true
         ))
@@ -219,12 +226,19 @@ class SiteMigrationActivity : AppCompatActivity() {
         status = label("", 13)
         content.addView(status)
 
+        directMigrationButton = Button(this).apply {
+            text = "直接迁移所选网站（本机）"
+            isAllCaps = false
+            setOnClickListener { beginDirectMigration() }
+        }
+        content.addView(directMigrationButton, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+
         exportButton = Button(this).apply {
-            text = "导出所选网站并准备迁移"
+            text = "加密导出迁移包（跨设备）"
             isAllCaps = false
             setOnClickListener { beginExport() }
         }
-        content.addView(exportButton, LinearLayout.LayoutParams(-1, dp(52)).apply { topMargin = dp(12) })
+        content.addView(exportButton, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) })
 
         importButton = Button(this).apply {
             text = "导入已有网站迁移包"
@@ -232,6 +246,14 @@ class SiteMigrationActivity : AppCompatActivity() {
             setOnClickListener { openArchive.launch(arrayOf("*/*")) }
         }
         content.addView(importButton, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) })
+
+        activateButton = Button(this).apply {
+            text = "切换已导入网站到 C 引擎"
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener { activateMigration() }
+        }
+        content.addView(activateButton, LinearLayout.LayoutParams(-1, dp(50)).apply { topMargin = dp(8) })
 
         content.addView(Button(this).apply {
             text = "打开完整备份中心"
@@ -325,12 +347,28 @@ class SiteMigrationActivity : AppCompatActivity() {
             return
         }
         exportingUrls = selected
+        directMigration = false
         requestPassword(restoring = false) { password ->
             pendingExportPassword?.fill(Char.MIN_VALUE)
             pendingExportPassword = password
             val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
             createArchive.launch("MAL-site-migration-" + stamp + ".malmigrate")
         }
+    }
+
+    private fun beginDirectMigration() {
+        val selected = selectedUrls()
+        if (selected.isEmpty()) {
+            status.text = "请先勾选至少一个网站，或使用“全选网站”。"
+            return
+        }
+        if (!riskAccepted.isChecked) {
+            status.text = "请先阅读并勾选风险确认。"
+            return
+        }
+        exportingUrls = selected
+        val ephemeralPassword = (UUID.randomUUID().toString() + UUID.randomUUID().toString()).toCharArray()
+        beginCapture(ephemeralPassword, null, direct = true)
     }
 
     private fun requestPassword(restoring: Boolean, accepted: (CharArray) -> Unit) {
@@ -375,10 +413,11 @@ class SiteMigrationActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun beginCapture(password: CharArray, uri: Uri) {
+    private fun beginCapture(password: CharArray, uri: Uri?, direct: Boolean = false) {
         capturePassword?.fill(Char.MIN_VALUE)
         capturePassword = password
         captureOutputUri = uri
+        directMigration = direct
         captureUrls = exportingUrls.distinctBy(SiteMigrationArchive::originOf)
         captureIndex = 0
         captureStates = JSONArray()
@@ -423,13 +462,11 @@ class SiteMigrationActivity : AppCompatActivity() {
     }
 
     private fun finishCaptureAndExport() {
-        val uri = captureOutputUri
         val password = capturePassword
-        if (uri == null || password == null) {
+        if (password == null) {
             finishExportFailure("迁移包保存状态丢失。")
             return
         }
-        status.text = "正在加密并保存迁移包……"
         val selected = exportingUrls
         val states = captureStates
         val captured = states.length()
@@ -438,6 +475,45 @@ class SiteMigrationActivity : AppCompatActivity() {
             states.optJSONObject(it)?.optBoolean("localStorageTruncated") == true
         }
 
+        if (directMigration) {
+            status.text = "正在加密并直接迁移所选网站……"
+            val temporaryArchive = File(cacheDir, "MAL-direct-migration-" + UUID.randomUUID() + ".malmigrate")
+            Thread {
+                val result = runCatching {
+                    try {
+                        FileOutputStream(temporaryArchive).use { output ->
+                            SiteMigrationArchive.export(this, selected, states, output, password)
+                        }
+                        FileInputStream(temporaryArchive).use { input ->
+                            SiteMigrationArchive.importArchive(this, input, password)
+                        }
+                    } finally {
+                        temporaryArchive.delete()
+                    }
+                }
+                password.fill(Char.MIN_VALUE)
+                runOnUiThread {
+                    busy = false
+                    directMigration = false
+                    capturePassword = null
+                    updateButtons()
+                    if (isDestroyed) return@runOnUiThread
+                    result.onSuccess { showImportComplete(it) }
+                        .onFailure { error ->
+                            status.text = "直接迁移失败：" + (error.localizedMessage ?: error.javaClass.simpleName) +
+                                "\n原 WebView 数据没有删除。你仍可尝试加密导出后再导入。"
+                        }
+                }
+            }.start()
+            return
+        }
+
+        val uri = captureOutputUri
+        if (uri == null) {
+            finishExportFailure("没有选择迁移包保存位置。")
+            return
+        }
+        status.text = "正在加密并保存迁移包……"
         Thread {
             val result = runCatching {
                 val output = contentResolver.openOutputStream(uri, "w") ?: error("无法打开迁移包保存位置")
@@ -445,6 +521,7 @@ class SiteMigrationActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 busy = false
+                directMigration = false
                 updateButtons()
                 if (isDestroyed) {
                     password.fill(Char.MIN_VALUE)
@@ -474,7 +551,7 @@ class SiteMigrationActivity : AppCompatActivity() {
                     " 个站点\n\n这些结果不代表登录状态一定恢复。原 WebView 数据没有删除。"
             )
             .setNegativeButton("稍后导入") { _, _ -> password.fill(Char.MIN_VALUE) }
-            .setPositiveButton("立即导入并切换") { _, _ -> importArchive(uri, password) }
+            .setPositiveButton("立即导入") { _, _ -> importArchive(uri, password) }
             .setOnCancelListener { password.fill(Char.MIN_VALUE) }
             .show()
     }
@@ -524,13 +601,14 @@ class SiteMigrationActivity : AppCompatActivity() {
             append("\n\n登录状态仍可能需要重新验证。桌面快捷方式的系统图标无法跨设备自动恢复，需要重新添加。")
             append("\n原 WebView 数据没有删除。")
         }
+        activateButton.visibility = View.VISIBLE
         AlertDialog.Builder(this)
             .setTitle("导入完成")
             .setMessage(message)
             .setNegativeButton("稍后切换", null)
-            .setPositiveButton("将所选网站切换到 C 引擎") { _, _ -> activateMigration() }
+            .setPositiveButton("现在切换") { _, _ -> activateMigration() }
             .show()
-        status.text = "导入完成。你可以现在切换，也可以稍后再切换。"
+        status.text = "导入完成。可现在切换，也可稍后点击页面中的“切换已导入网站到 C 引擎”。"
     }
 
     private fun activateMigration() {
@@ -551,6 +629,7 @@ class SiteMigrationActivity : AppCompatActivity() {
 
     private fun finishExportFailure(message: String) {
         busy = false
+        directMigration = false
         capturePassword?.fill(Char.MIN_VALUE)
         capturePassword = null
         updateButtons()
@@ -567,8 +646,10 @@ class SiteMigrationActivity : AppCompatActivity() {
         if (!::status.isInitialized) return
         val count = selectedUrls().size
         if (!busy) status.text = "已选择 " + count + "/" + checks.size + " 个网站。勾选包含重要登录状态的网站前，请先考虑重新登录风险。"
+        directMigrationButton.isEnabled = !busy && count > 0 && riskAccepted.isChecked
         exportButton.isEnabled = !busy && count > 0 && riskAccepted.isChecked
         importButton.isEnabled = !busy && riskAccepted.isChecked
+        activateButton.isEnabled = !busy && importedUrls.isNotEmpty()
         selectAllButton.isEnabled = !busy
         clearSelectionButton.isEnabled = !busy
         riskAccepted.isEnabled = !busy
