@@ -65,6 +65,10 @@ import com.shixu.minibrowser.service.KeepAliveService
 import com.shixu.minibrowser.shortcut.ShortcutManagerHelper
 import com.shixu.minibrowser.update.UpdateManager
 import com.shixu.minibrowser.backup.FullArchiveActivity
+import com.cefrium.CefriumBrowser
+import com.cefrium.CefriumChromeClient
+import com.cefrium.CefriumNavigationClient
+import com.shixu.minibrowser.web.CefriumNativeWebBridge
 import com.shixu.minibrowser.web.NativeWebBridge
 import com.shixu.minibrowser.web.SiteIdentityHelper
 import com.shixu.minibrowser.web.UrlTools
@@ -87,6 +91,7 @@ open class MainActivity : AppCompatActivity() {
     private val pages by lazy { BrowserPages(binding.root) }
     private val tabs = mutableListOf<BrowserTab>()
     private val bridges = mutableMapOf<BrowserTab, NativeWebBridge>()
+    private val cefriumBridges = mutableMapOf<BrowserTab, CefriumNativeWebBridge>()
     private val deferredLoads = mutableSetOf<BrowserTab>()
     private var gridGeneration = 0
     private val tabUrls = mutableMapOf<BrowserTab, String>()
@@ -199,14 +204,11 @@ open class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         database = BrowserDatabase(this)
         iconDecodeExecutor.execute { runCatching { TemporaryCache.pruneCamera(cacheDir) } }
-        activeWeb = BrowserTab(this, WebView(this))
-        tabs.add(activeWeb)
-        binding.tabHost.addView(activeWeb)
+        activeWeb = createBrowserTab()
         database.addCategory("未分类")
 
         configureSystemInsets()
         binding.root.viewTreeObserver.addOnDrawListener(edgeDraw)
-        configureWebView()
         configureBrowserUi()
         configureBackHandling()
         requestNotificationPermissionOnce()
@@ -529,11 +531,127 @@ open class MainActivity : AppCompatActivity() {
 
     @Suppress("SetJavaScriptEnabled")
     private fun createBrowserTab(): BrowserTab {
-        val tab = BrowserTab(this, WebView(this))
+        val tab = if (BrowserPrefs.chromiumEngineEnabled(this)) {
+            BrowserTab.chromium(this)
+        } else {
+            BrowserTab(this, WebView(this))
+        }
         tabs.add(tab)
         binding.tabHost.addView(tab)
-        configureWebView(tab)
+        tab.setPageVisible(false)
+        configureBrowserTab(tab)
         return tab
+    }
+
+    private fun configureBrowserTab(tab: BrowserTab = activeWeb) {
+        if (tab.isChromium) configureCefriumTab(tab) else configureWebView(tab)
+    }
+
+    @Suppress("SetJavaScriptEnabled")
+    private fun configureCefriumTab(tab: BrowserTab) {
+        val browser = tab.chromiumBrowser ?: return
+        val bridge = CefriumNativeWebBridge(
+            context = this,
+            browserProvider = { tab.chromiumBrowser },
+            notificationToggle = { BrowserPrefs.webNotifications(this) },
+            onPageScroll = { tab.dispatchPageScrollChanged() }
+        )
+        cefriumBridges[tab] = bridge
+        bridge.install(browser)
+        browser.setMediaPlaybackRequiresUserGesture(true)
+        browser.setUserAgentOverride(buildUserAgent())
+        browser.setNavigationClient(object : CefriumNavigationClient {
+            override fun onBeforeNavigate(
+                browser: CefriumBrowser,
+                request: CefriumBrowser.NavigationRequest
+            ): Boolean {
+                val url = request.url
+                if (UrlTools.isHttpOrHttps(url) || url.startsWith("about:") ||
+                    url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("file:")
+                ) return false
+                openExternalScheme(url)
+                return true
+            }
+
+            override fun onLoadStart(browser: CefriumBrowser, url: String) {
+                if (clearancePage === tab) clearancePage = null
+                if (url.isNotBlank()) tabUrls[tab] = url
+                if (tab !== activeWeb) return
+                pendingWebPermissionRequest?.deny()
+                pendingWebPermissionRequest = null
+                lastPageTitle = ""
+                lastFavicon = null
+                binding.loadingProgress.visibility = View.VISIBLE
+                if (!shortcutMode || BrowserPrefs.showStatusBarInShortcut(this@MainActivity)) {
+                    setBrowserChromeColor(Color.WHITE)
+                }
+            }
+
+            override fun onUrlChanged(browser: CefriumBrowser, url: String) {
+                if (url.isNotBlank()) tabUrls[tab] = url
+                if (tab === activeWeb && browserVisible) binding.urlInput.setText(url)
+            }
+
+            override fun onLoadingStateChanged(
+                browser: CefriumBrowser,
+                loading: Boolean,
+                canGoBack: Boolean,
+                canGoForward: Boolean
+            ) {
+                if (tab !== activeWeb) return
+                binding.loadingProgress.visibility = if (loading) View.VISIBLE else View.GONE
+                if (!loading) {
+                    val url = browser.url.orEmpty()
+                    if (UrlTools.isHttpOrHttps(url)) {
+                        database.saveLastUrl(url)
+                        database.markWebsiteOpened(url)
+                        binding.urlInput.setText(url)
+                        updatePageChromeColor(tab)
+                        notifyKeepAliveUrl(url)
+                    }
+                }
+                updateNavButtons()
+            }
+
+            override fun onProgressChanged(browser: CefriumBrowser, percent: Int) {
+                if (tab !== activeWeb) return
+                binding.loadingProgress.progress = percent.coerceIn(0, 100)
+                binding.loadingProgress.visibility = if (percent in 1..99) View.VISIBLE else View.GONE
+            }
+        })
+
+        browser.setChromeClient(object : CefriumChromeClient {
+            override fun onTitleChanged(browser: CefriumBrowser, title: String) {
+                if (tab === activeWeb) lastPageTitle = title
+            }
+
+            override fun onCreateWindow(
+                browser: CefriumBrowser,
+                popup: CefriumBrowser,
+                url: String,
+                isUserGesture: Boolean
+            ): Boolean {
+                val popupTab = BrowserTab(this@MainActivity, popup)
+                tabs.add(popupTab)
+                binding.tabHost.addView(popupTab)
+                configureBrowserTab(popupTab)
+                selectTab(popupTab)
+                if (url.isNotBlank() && url != "about:blank") popup.loadUrl(url)
+                return true
+            }
+
+            override fun onCloseWindow(browser: CefriumBrowser) {
+                tabs.firstOrNull { it.chromiumBrowser === browser }?.let { closeTab(it) }
+            }
+
+            override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
+                setFullscreen(fullscreen)
+            }
+        })
+        browser.setPageVisible(tab === activeWeb && browserVisible)
+        tab.setOnPageScrollChangeListener {
+            if (tab === activeWeb) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
+        }
     }
 
     private fun configureWebView(tab: BrowserTab = activeWeb) {
