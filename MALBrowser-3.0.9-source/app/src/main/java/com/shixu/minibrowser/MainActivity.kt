@@ -3229,6 +3229,21 @@ open class MainActivity : AppCompatActivity() {
     private val probes = mutableSetOf<WebView>()
     private fun resolveSavedIdentity(url: String) {
         val original = database.getWebsiteByUrl(url) ?: return
+        val cachedMetadata = siteMetadataRepository.get(url)
+        if (cachedMetadata != null) {
+            val fallbackTitle = SiteIdentityHelper.cleanDisplayName("", url)
+            val cachedTitle = cachedMetadata.title?.takeIf { it.isNotBlank() }
+            val title = if (original.title == fallbackTitle) cachedTitle ?: original.title else original.title
+            val updated = original.copy(
+                title = title,
+                iconPath = cachedMetadata.iconLocalPath ?: original.iconPath
+            )
+            if (updated != original) database.upsertWebsite(updated)
+            if (!cachedMetadata.iconLocalPath.isNullOrBlank()) {
+                if (!browserVisible) refreshHome()
+                return
+            }
+        }
         val probe = WebView(this)
         probes.add(probe)
         probe.settings.allowFileAccess = false
