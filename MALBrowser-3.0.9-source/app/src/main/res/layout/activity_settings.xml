@@ -339,6 +339,23 @@
                 android:minHeight="48dp"
                 android:layout_marginTop="12dp"
                 android:text="打开 Chromium 内核预览" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="把已有网页库、桌面快捷方式和当前标签页迁移为优先使用 C 引擎。不会批量同时打开所有网站；当前网页会立即尝试重新打开，其余网站在下次打开时切换。"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/chromiumMigrationButton"
+                style="@style/MAL.PrimaryButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:layout_marginTop="10dp"
+                android:text="迁移旧网站到 C 引擎" />
         </LinearLayout>
 
         <TextView

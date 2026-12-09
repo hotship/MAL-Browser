@@ -64,6 +64,7 @@ import com.shixu.minibrowser.databinding.ActivityMainBinding
 import com.shixu.minibrowser.service.KeepAliveService
 import com.shixu.minibrowser.shortcut.ShortcutManagerHelper
 import com.shixu.minibrowser.update.UpdateManager
+import com.shixu.minibrowser.engine.CefriumRuntime
 import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
@@ -299,6 +300,10 @@ open class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         if (!::binding.isInitialized) return
         setIntent(intent)
+        if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
+            migrateLegacySitesToChromium()
+            return
+        }
         handleLaunchIntent(intent, initialLaunch = false)
     }
 
@@ -581,30 +586,49 @@ open class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("SetJavaScriptEnabled")
-    private fun createBrowserTab(forceLegacy: Boolean = false): BrowserTab {
-        val useChromium = !forceLegacy && !chromiumUnavailableForSession && BrowserPrefs.chromiumEngineEnabled(this)
+    private fun createBrowserTab(
+        forceLegacy: Boolean = false,
+        forceChromium: Boolean = false
+    ): BrowserTab {
+        require(!(forceLegacy && forceChromium)) { "不能同时强制选择 WebView 和 Chromium。" }
+        val useChromium = forceChromium ||
+            (!forceLegacy && !chromiumUnavailableForSession && BrowserPrefs.chromiumEngineEnabled(this))
+
         var tab = if (useChromium) {
-            runCatching { BrowserTab.chromium(this) }.getOrElse {
+            runCatching { BrowserTab.chromium(this) }.getOrElse { error ->
                 chromiumUnavailableForSession = true
-                Toast.makeText(this, "内置 Chromium 初始化失败，已临时切回系统 WebView。", Toast.LENGTH_LONG).show()
+                val detail = chromiumFailureText(error)
+                android.util.Log.e("MALChromium", "Chromium browser creation failed", error)
+                if (forceChromium) {
+                    throw IllegalStateException("内置 Chromium 初始化失败：$detail", error)
+                }
+                Toast.makeText(this, "内置 Chromium 初始化失败，已回退 WebView：$detail", Toast.LENGTH_LONG).show()
                 BrowserTab(this, WebView(this))
             }
         } else {
             BrowserTab(this, WebView(this))
         }
+
         tabs.add(tab)
         binding.tabHost.addView(tab)
         tab.setPageVisible(false)
-        try {
-            configureBrowserTab(tab)
-        } catch (error: Exception) {
-            if (!tab.isChromium) throw error
+
+        val configurationFailure = runCatching { configureBrowserTab(tab) }.exceptionOrNull()
+        if (configurationFailure != null) {
+            if (!tab.isChromium) throw configurationFailure
             cefriumBridges.remove(tab)?.close()
             tabs.remove(tab)
             binding.tabHost.removeView(tab)
             tab.destroy()
             chromiumUnavailableForSession = true
-            Toast.makeText(this, "内置 Chromium 初始化失败，已临时切回系统 WebView。", Toast.LENGTH_LONG).show()
+
+            val detail = chromiumFailureText(configurationFailure)
+            android.util.Log.e("MALChromium", "Chromium browser configuration failed", configurationFailure)
+            if (forceChromium) {
+                throw IllegalStateException("内置 Chromium 配置失败：$detail", configurationFailure)
+            }
+
+            Toast.makeText(this, "内置 Chromium 配置失败，已回退 WebView：$detail", Toast.LENGTH_LONG).show()
             tab = BrowserTab(this, WebView(this))
             tabs.add(tab)
             binding.tabHost.addView(tab)
@@ -612,6 +636,103 @@ open class MainActivity : AppCompatActivity() {
             configureBrowserTab(tab)
         }
         return tab
+    }
+
+    private fun chromiumFailureText(error: Throwable): String {
+        val messages = linkedSetOf<String>()
+        CefriumRuntime.failureReason()?.takeIf { it.isNotBlank() }
+            ?.let { messages.add("运行时配置：$it") }
+        generateSequence(error) { it.cause }
+            .mapNotNull { it.message?.trim()?.takeIf(String::isNotBlank) }
+            .forEach(messages::add)
+        return messages.joinToString("；").ifBlank { error.javaClass.simpleName }
+    }
+
+    private fun openMigratedUrlInChromium(
+        url: String,
+        forceNew: Boolean,
+        pinnedMode: Boolean = false
+    ) {
+        if (!UrlTools.isHttpOrHttps(url)) {
+            Toast.makeText(this, "这个地址暂不支持通过 C 引擎迁移。", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val page = try {
+            val canReuseCurrentChromium = activeWeb.isChromium &&
+                (!forceNew || (activeWeb.url.isNullOrBlank() && activeWeb !in tabUrls))
+            if (canReuseCurrentChromium) activeWeb else createBrowserTab(forceChromium = true)
+        } catch (error: Throwable) {
+            showChromiumMigrationFailure(url, error, forceNew, pinnedMode)
+            return
+        }
+
+        pages.clear()
+        tabUrls[page] = url
+        selectTab(page)
+        page.loadUrl(url)
+        if (pinnedMode) applyDisplayMode(true)
+    }
+
+    private fun showChromiumMigrationFailure(
+        url: String,
+        error: Throwable,
+        forceNew: Boolean,
+        pinnedMode: Boolean
+    ) {
+        val detail = chromiumFailureText(error).take(700)
+        android.util.Log.e("MALChromium", "Could not migrate URL to Chromium: $url", error)
+        MalDialog(this)
+            .setTitle("C 引擎打开失败")
+            .setMessage("内置 Chromium 没能打开这个网站。\n\n错误原因：$detail\n\n本次没有迁移成功。原 Web 页面、Cookie 和网站数据均保留。你可以稍后重试，或暂时使用 Web 引擎打开。")
+            .setNegativeButton("保留当前页面", null)
+            .setPositiveButton("使用 Web 打开") { _, _ ->
+                openUrlInLegacy(url, forceNew, pinnedMode)
+            }
+            .show()
+    }
+
+    private fun openUrlInLegacy(url: String, forceNew: Boolean, pinnedMode: Boolean) {
+        val canReuseCurrentLegacy = !activeWeb.isChromium &&
+            (!forceNew || (activeWeb.url.isNullOrBlank() && activeWeb !in tabUrls))
+        val page = if (canReuseCurrentLegacy) activeWeb else createBrowserTab(forceLegacy = true)
+        pages.clear()
+        tabUrls[page] = url
+        selectTab(page)
+        page.loadUrl(url)
+        if (pinnedMode) applyDisplayMode(true)
+    }
+
+    private fun migrateLegacySitesToChromium() {
+        val urls = linkedSetOf<String>()
+        database.getWebsites().mapNotNullTo(urls) { it.url.takeIf(UrlTools::isHttpOrHttps) }
+        database.getAllShortcuts().mapNotNullTo(urls) { it.url.takeIf(UrlTools::isHttpOrHttps) }
+        database.getLastUrl()?.takeIf(UrlTools::isHttpOrHttps)?.let(urls::add)
+        tabs.forEach { tab ->
+            (tab.url ?: tabUrls[tab])?.takeIf(UrlTools::isHttpOrHttps)?.let(urls::add)
+        }
+
+        if (urls.isEmpty()) {
+            Toast.makeText(this, "没有找到可迁移的网站。先在 MAL 中保存网站或打开一个网页，再试一次。", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        BrowserPrefs.addChromiumMigratedUrls(this, urls)
+        BrowserPrefs.setChromiumEngineEnabled(this, true)
+
+        val currentUrl = if (browserVisible) {
+            (activeWeb.url ?: tabUrls[activeWeb])?.takeIf(UrlTools::isHttpOrHttps)
+        } else null
+
+        Toast.makeText(
+            this,
+            "已将 ${urls.size} 个旧网站设为优先使用 C 引擎。其他网站不受影响；当前网页将立即尝试重新打开。",
+            Toast.LENGTH_LONG
+        ).show()
+
+        if (currentUrl != null) {
+            openMigratedUrlInChromium(currentUrl, forceNew = false)
+        }
     }
 
     private fun configureBrowserTab(tab: BrowserTab = activeWeb) {
@@ -1044,8 +1165,13 @@ open class MainActivity : AppCompatActivity() {
             val shortcut = database.getShortcut(shortcutId)
             if (shortcut != null) {
                 currentShortcutId = shortcutId
-                applyDisplayMode(shortcut.displayMode == DISPLAY_FULLSCREEN)
-                activeWeb.loadUrl(shortcut.url)
+                val pinnedMode = shortcut.displayMode == DISPLAY_FULLSCREEN
+                if (BrowserPrefs.isChromiumMigratedUrl(this, shortcut.url)) {
+                    openMigratedUrlInChromium(shortcut.url, forceNew = true, pinnedMode = pinnedMode)
+                } else {
+                    applyDisplayMode(pinnedMode)
+                    activeWeb.loadUrl(shortcut.url)
+                }
                 return
             }
             val fallbackUrl = intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_URL)?.takeIf(UrlTools::isHttpOrHttps)
@@ -1065,8 +1191,12 @@ open class MainActivity : AppCompatActivity() {
                     )
                 )
                 currentShortcutId = shortcutId
-                applyDisplayMode(true)
-                activeWeb.loadUrl(fallbackUrl)
+                if (BrowserPrefs.isChromiumMigratedUrl(this, fallbackUrl)) {
+                    openMigratedUrlInChromium(fallbackUrl, forceNew = true, pinnedMode = true)
+                } else {
+                    applyDisplayMode(true)
+                    activeWeb.loadUrl(fallbackUrl)
+                }
                 Toast.makeText(this, "已自动修复这个快捷方式的本地记录。", Toast.LENGTH_SHORT).show()
                 return
             }
@@ -1150,6 +1280,10 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun openUrl(url: String) {
+        if (BrowserPrefs.isChromiumMigratedUrl(this, url)) {
+            openMigratedUrlInChromium(url, forceNew = false)
+            return
+        }
         showBrowserUi()
         binding.urlInput.setText(url)
         activeWeb.loadUrl(url)
@@ -2220,6 +2354,10 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun newTab(url: String) {
+        if (BrowserPrefs.isChromiumMigratedUrl(this, url)) {
+            openMigratedUrlInChromium(url, forceNew = true)
+            return
+        }
         pages.clear()
         val page = if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) activeWeb else createBrowserTab()
         tabUrls[page] = url

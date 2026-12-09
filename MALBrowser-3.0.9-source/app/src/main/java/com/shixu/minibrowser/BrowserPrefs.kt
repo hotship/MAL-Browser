@@ -12,6 +12,9 @@ object BrowserPrefs {
     private const val KEY_SHOW_STATUS_BAR_IN_SHORTCUT = "show_status_bar_in_shortcut"
     private const val KEY_HOME_COLUMNS = "home_columns"
     private const val KEY_CHROMIUM_ENGINE = "chromium_engine_enabled"
+    private const val KEY_CHROMIUM_MIGRATED_URLS = "chromium_migrated_urls"
+
+    const val ACTION_MIGRATE_LEGACY_SITES = "com.shixu.minibrowser.action.MIGRATE_LEGACY_SITES"
 
     private const val KEY_GH_OWNER = "backup_github_owner"
     private const val KEY_GH_REPO = "backup_github_repo"
@@ -48,6 +51,21 @@ object BrowserPrefs {
     fun chromiumEngineEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_CHROMIUM_ENGINE, false)
     fun setChromiumEngineEnabled(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean(KEY_CHROMIUM_ENGINE, value).apply()
+
+    /** URLs explicitly migrated by the user always prefer Chromium, even if the global experimental switch is off. */
+    fun chromiumMigratedUrls(context: Context): Set<String> =
+        prefs(context).getStringSet(KEY_CHROMIUM_MIGRATED_URLS, emptySet())?.toSet().orEmpty()
+
+    fun addChromiumMigratedUrls(context: Context, urls: Set<String>) {
+        val merged = chromiumMigratedUrls(context).toMutableSet()
+        urls.asSequence().map(String::trim)
+            .filter { it.startsWith("https://", true) || it.startsWith("http://", true) }
+            .forEach(merged::add)
+        prefs(context).edit().putStringSet(KEY_CHROMIUM_MIGRATED_URLS, merged).apply()
+    }
+
+    fun isChromiumMigratedUrl(context: Context, url: String?): Boolean =
+        !url.isNullOrBlank() && url.trim() in chromiumMigratedUrls(context)
 
     fun notificationPermissionAsked(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
     fun setNotificationPermissionAsked(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, value).apply()

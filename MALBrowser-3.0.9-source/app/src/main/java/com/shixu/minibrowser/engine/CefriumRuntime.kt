@@ -50,8 +50,10 @@ internal object CefriumRuntime {
     fun failureReason(): String? = initializationFailure
 
     fun persistentProfile(): CefriumProfile {
+        val reason = initializationFailure?.takeIf { it.isNotBlank() }
+            ?.let { "；初始化原因：$it" }.orEmpty()
         check(configuredDirectory != null) {
-            "CefriumRuntime.configure 必须先于创建浏览器调用"
+            "CefriumRuntime.configure 必须先于创建浏览器调用$reason"
         }
         return CefriumProfile.get(PROFILE_NAME)
     }
