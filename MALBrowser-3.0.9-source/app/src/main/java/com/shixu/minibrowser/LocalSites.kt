@@ -25,6 +25,32 @@ internal class LocalSites(private val root: File) {
         hostPattern.matches(Uri.parse(url).host.orEmpty())
     }.getOrDefault(false)
 
+    fun identity(url: String, fallback: String): LocalIdentity.Info? {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        val host = uri.host.orEmpty()
+        if (!hostPattern.matches(host)) return null
+        val id = host.substringBefore('.').removeSuffix("-mal")
+        val base = runCatching { root.canonicalFile }.getOrNull() ?: return null
+        val folder = runCatching { File(root, id).canonicalFile }.getOrNull() ?: return null
+        if (!folder.isDirectory || !folder.path.startsWith(base.path + File.separator)) return null
+        val relative = Uri.decode(uri.encodedPath.orEmpty()).trimStart('/').ifBlank { "index.html" }
+        val entry = runCatching { File(folder, relative).canonicalFile }.getOrNull() ?: return null
+        if (!entry.isFile || !entry.path.startsWith(folder.path + File.separator)) return null
+        return runCatching { LocalIdentity.read(folder, entry.relativeTo(folder).invariantSeparatorsPath, fallback) }.getOrNull()
+    }
+
+    fun assetUrl(pageUrl: String, asset: File): String? {
+        val uri = runCatching { Uri.parse(pageUrl) }.getOrNull() ?: return null
+        val host = uri.host.orEmpty()
+        if (!hostPattern.matches(host)) return null
+        val id = host.substringBefore('.').removeSuffix("-mal")
+        val folder = runCatching { File(root, id).canonicalFile }.getOrNull() ?: return null
+        val file = runCatching { asset.canonicalFile }.getOrNull() ?: return null
+        if (!file.isFile || !file.path.startsWith(folder.path + File.separator)) return null
+        val relative = file.relativeTo(folder).invariantSeparatorsPath
+        return uri.buildUpon().encodedPath("/" + Uri.encode(relative, "/")).build().toString()
+    }
+
     /** Register all previously imported origins before the first Chromium browser is created. */
     fun registerAllCefrium(profile: CefriumProfile) {
         root.listFiles()?.asSequence()

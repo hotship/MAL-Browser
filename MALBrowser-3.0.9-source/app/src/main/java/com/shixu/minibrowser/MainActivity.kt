@@ -96,6 +96,11 @@ open class MainActivity : AppCompatActivity() {
     private lateinit var database: BrowserDatabase
     private lateinit var activeWeb: BrowserTab
     private val pages by lazy { BrowserPages(binding.root) }
+
+    // The first tab is configured inside createBrowserTab(), before onCreate can assign
+    // its return value to activeWeb. Never dereference the lateinit property from setup callbacks.
+    private fun isActiveTab(tab: BrowserTab): Boolean =
+        ::activeWeb.isInitialized && activeWeb === tab
     private val tabs = mutableListOf<BrowserTab>()
     private val bridges = mutableMapOf<BrowserTab, NativeWebBridge>()
     private val cefriumBridges = mutableMapOf<BrowserTab, CefriumNativeWebBridge>()
@@ -166,7 +171,7 @@ open class MainActivity : AppCompatActivity() {
         val tab = pendingCefriumPermissionTab
         pendingCefriumPermissionRequest = null
         pendingCefriumPermissionTab = null
-        if (tab == null || tab !== activeWeb || !browserVisible) {
+        if (tab == null || !isActiveTab(tab) || !browserVisible) {
             runCatching { request.deny() }
             return@registerForActivityResult
         }
@@ -604,7 +609,7 @@ open class MainActivity : AppCompatActivity() {
                 if (forceChromium) {
                     throw IllegalStateException("内置 Chromium 初始化失败：$detail", error)
                 }
-                Toast.makeText(this, "内置 Chromium 初始化失败，已回退 WebView：$detail", Toast.LENGTH_LONG).show()
+                showChromiumFallbackNotice("创建 Chromium 浏览器", error)
                 BrowserTab(this, WebView(this))
             }
         } else {
@@ -630,7 +635,7 @@ open class MainActivity : AppCompatActivity() {
                 throw IllegalStateException("内置 Chromium 配置失败：$detail", configurationFailure)
             }
 
-            Toast.makeText(this, "内置 Chromium 配置失败，已回退 WebView：$detail", Toast.LENGTH_LONG).show()
+            showChromiumFallbackNotice("配置 Chromium 浏览器", configurationFailure)
             tab = BrowserTab(this, WebView(this))
             tabs.add(tab)
             binding.tabHost.addView(tab)
@@ -712,10 +717,40 @@ open class MainActivity : AppCompatActivity() {
         val messages = linkedSetOf<String>()
         CefriumRuntime.failureReason()?.takeIf { it.isNotBlank() }
             ?.let { messages.add("运行时配置：$it") }
-        generateSequence(error) { it.cause }
-            .mapNotNull { it.message?.trim()?.takeIf(String::isNotBlank) }
-            .forEach(messages::add)
+        generateSequence(error) { it.cause }.forEach { cause ->
+            val message = cause.message?.trim().orEmpty()
+            messages.add(cause.javaClass.simpleName + if (message.isBlank()) "" else ": " + message)
+        }
         return messages.joinToString("；").ifBlank { error.javaClass.simpleName }
+    }
+
+    private fun showChromiumFallbackNotice(stage: String, error: Throwable) {
+        val diagnostic = buildString {
+            append("阶段：").append(stage).append("\n\n")
+            append("原因：").append(chromiumFailureText(error)).append("\n\n")
+            append(android.util.Log.getStackTraceString(error))
+        }
+        android.util.Log.e("MALChromium", "Chromium fallback: " + stage, error)
+        val body = TextView(this).apply {
+            text = diagnostic
+            textSize = 13f
+            setTextIsSelectable(true)
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(body)
+            layoutParams = ViewGroup.LayoutParams(-1, dp(320))
+        }
+        androidx.appcompat.app.AlertDialog.Builder(this)
+            .setTitle("Chromium 已回退 WebView")
+            .setView(scroll)
+            .setPositiveButton("知道了", null)
+            .setNeutralButton("复制诊断信息") { _, _ ->
+                getSystemService(android.content.ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("MAL Chromium diagnostics", diagnostic))
+                Toast.makeText(this, "诊断信息已复制", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun openMigratedUrlInChromium(
@@ -774,7 +809,7 @@ open class MainActivity : AppCompatActivity() {
         if (pinnedMode) applyDisplayMode(true)
     }
 
-    private fun configureBrowserTab(tab: BrowserTab = activeWeb) {
+    private fun configureBrowserTab(tab: BrowserTab) {
         if (tab.isChromium) configureCefriumTab(tab) else configureWebView(tab)
     }
 
@@ -812,7 +847,7 @@ open class MainActivity : AppCompatActivity() {
             override fun onLoadStart(browser: CefriumBrowser, url: String) {
                 if (clearancePage === tab) clearancePage = null
                 if (url.isNotBlank()) tabUrls[tab] = url
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 pendingWebPermissionRequest?.deny()
                 pendingWebPermissionRequest = null
                 denyPendingCefriumPermission(tab)
@@ -826,7 +861,7 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onUrlChanged(browser: CefriumBrowser, url: String) {
                 if (url.isNotBlank()) tabUrls[tab] = url
-                if (tab === activeWeb && browserVisible) binding.urlInput.setText(url)
+                if (isActiveTab(tab) && browserVisible) binding.urlInput.setText(url)
             }
 
             override fun onLoadingStateChanged(
@@ -841,7 +876,7 @@ open class MainActivity : AppCompatActivity() {
                         restorePendingLocalStorage(tab, loadedUrl)
                     }
                 }
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 binding.loadingProgress.visibility = if (loading) View.VISIBLE else View.GONE
                 if (!loading) {
                     val url = browser.url.orEmpty()
@@ -857,7 +892,7 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onProgressChanged(browser: CefriumBrowser, percent: Int) {
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 binding.loadingProgress.progress = percent.coerceIn(0, 100)
                 binding.loadingProgress.visibility = if (percent in 1..99) View.VISIBLE else View.GONE
             }
@@ -873,13 +908,13 @@ open class MainActivity : AppCompatActivity() {
 
         browser.setChromeClient(object : CefriumChromeClient {
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
-                if (tab === activeWeb) lastPageTitle = title
+                if (isActiveTab(tab)) lastPageTitle = title
             }
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
                 val iconUrl = urls.firstOrNull() ?: return
                 browser.downloadImage(iconUrl, 128) { _, bitmap ->
-                    if (!isDestroyed && tab === activeWeb && bitmap != null) {
+                    if (!isDestroyed && isActiveTab(tab) && bitmap != null) {
                         tab.setFavicon(bitmap)
                         lastFavicon = bitmap
                         val pageUrl = browser.url ?: tabUrls[tab]
@@ -917,7 +952,7 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onPermissionRequest(browser: CefriumBrowser, request: CefriumPermissionRequest) {
                 runOnUiThread {
-                    if (!isFinishing && !isDestroyed && tab in tabs && tab === activeWeb && browserVisible) {
+                    if (!isFinishing && !isDestroyed && tab in tabs && isActiveTab(tab) && browserVisible) {
                         promptCefriumPermissions(tab, request)
                     } else {
                         runCatching { request.deny() }
@@ -993,13 +1028,13 @@ open class MainActivity : AppCompatActivity() {
                 }
             }
         })
-        browser.setPageVisible(tab === activeWeb && browserVisible)
+        browser.setPageVisible(isActiveTab(tab) && browserVisible)
         tab.setOnPageScrollChangeListener {
-            if (tab === activeWeb) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
+            if (isActiveTab(tab)) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
         }
     }
 
-    private fun configureWebView(tab: BrowserTab = activeWeb) {
+    private fun configureWebView(tab: BrowserTab) {
         val target = tab.webView
         val nativeBridge = NativeWebBridge(this, { target }, { BrowserPrefs.webNotifications(this) })
         bridges[tab] = nativeBridge
@@ -1017,7 +1052,7 @@ open class MainActivity : AppCompatActivity() {
         target.addJavascriptInterface(nativeBridge, NativeWebBridge.INTERFACE_NAME)
         NativeWebBridge.installDocumentStartScript(target)
         tab.setOnPageScrollChangeListener {
-            if (tab === activeWeb) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
+            if (isActiveTab(tab)) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
         }
 
         target.webViewClient = object : WebViewClient() {
@@ -1028,8 +1063,8 @@ open class MainActivity : AppCompatActivity() {
                 if (clearancePage === tab) clearancePage = null
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
                 if (url != null) tabUrls[tab] = url
-                if (tab === activeWeb) { pendingWebPermissionRequest?.deny(); pendingWebPermissionRequest = null }
-                if (tab !== activeWeb) return
+                if (isActiveTab(tab)) { pendingWebPermissionRequest?.deny(); pendingWebPermissionRequest = null }
+                if (!isActiveTab(tab)) return
                 lastPageTitle = ""
                 lastFavicon = null
                 binding.loadingProgress.visibility = View.VISIBLE
@@ -1042,7 +1077,7 @@ open class MainActivity : AppCompatActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
                 if (UrlTools.isHttpOrHttps(url)) {
-                    if (request.isForMainFrame && tab === activeWeb &&
+                    if (request.isForMainFrame && isActiveTab(tab) &&
                         BrowserPrefs.isChromiumMigratedUrl(this@MainActivity, url)
                     ) {
                         openMigratedUrlInChromium(url, forceNew = false, pinnedMode = shortcutMode)
@@ -1064,7 +1099,7 @@ open class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 binding.loadingProgress.visibility = View.GONE
                 if (UrlTools.isHttpOrHttps(url)) {
                     if (pendingCookieWrite?.isDone != false) {
@@ -1089,20 +1124,20 @@ open class MainActivity : AppCompatActivity() {
 
         target.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView, title: String?) {
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 lastPageTitle = title.orEmpty()
 
                 super.onReceivedTitle(view, title)
             }
 
             override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 lastFavicon = icon
                 super.onReceivedIcon(view, icon)
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (tab !== activeWeb) return
+                if (!isActiveTab(tab)) return
                 binding.loadingProgress.progress = newProgress
                 binding.loadingProgress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
                 super.onProgressChanged(view, newProgress)
@@ -1127,7 +1162,7 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest) {
-                runOnUiThread { if (tab === activeWeb && browserVisible) promptWebPermissions(request) else request.deny() }
+                runOnUiThread { if (isActiveTab(tab) && browserVisible) promptWebPermissions(request) else request.deny() }
             }
 
             override fun onPermissionRequestCanceled(request: PermissionRequest) {
@@ -1328,7 +1363,7 @@ open class MainActivity : AppCompatActivity() {
     private fun syncChromiumPageVisibility(activityVisible: Boolean = true) {
         val shouldShow = activityVisible && browserVisible
         tabs.forEach { tab ->
-            if (tab.isChromium) tab.setPageVisible(shouldShow && tab === activeWeb)
+            if (tab.isChromium) tab.setPageVisible(shouldShow && isActiveTab(tab))
         }
     }
 
@@ -1730,7 +1765,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun showBrowserMenu() {
-        val items = arrayOf("主页", "前进", "刷新", "添加到桌面", "保存到首页", "添加网页", "新建分类", "浏览器设置", "返回上一页", if (fullscreen || shortcutMode) "退出全屏" else "进入全屏", "复制选中文字", "粘贴到输入框", "网页通知")
+        val items = arrayOf("主页", "前进", "刷新", "添加到桌面", "保存到首页", "添加网页", "新建分类", "浏览器设置", "返回上一页", if (fullscreen || shortcutMode) "退出全屏" else "进入全屏", "复制选中文字", "粘贴到输入框", "网页通知", "获取/重新读取图标和名称")
         val menu = if (fullscreen || shortcutMode) items + "收起底栏" else items
         MalDialog(this)
             .setTitle("网页菜单")
@@ -1748,7 +1783,8 @@ open class MainActivity : AppCompatActivity() {
                     10 -> copySelection()
                     11 -> pasteIntoPage()
                     12 -> notificationSettings()
-                    13 -> binding.browserHeader.visibility = View.GONE
+                    13 -> refreshCurrentPageIdentity()
+                    14 -> binding.browserHeader.visibility = View.GONE
                     6 -> showAddCategoryDialog()
                     7 -> startActivity(Intent(this, SettingsActivity::class.java))
                 }
@@ -1794,13 +1830,33 @@ open class MainActivity : AppCompatActivity() {
         val input = EditText(this).apply {
             setText(defaultTitle); selectAll(); maxLines = 1; setPadding(dp(20), dp(14), dp(20), dp(14))
         }
+        val refreshIdentity = android.widget.CheckBox(this).apply {
+            text = "添加前重新读取网页名称和图标"
+            isChecked = true
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(input)
+            addView(refreshIdentity)
+        }
         MalDialog(this)
             .setTitle("添加到主屏幕")
-            .setMessage("桌面入口仍保持无浏览器工具栏的独立网页模式。")
-            .setView(input)
+            .setMessage("桌面入口仍保持无浏览器工具栏的独立网页模式。重新读取尤其适合本地 HTML、图标刚更新或之前没有读取到图标的页面。")
+            .setView(form)
             .setNegativeButton("取消", null)
             .setPositiveButton("添加") { _, _ ->
-                createAndPinShortcut(input.text?.toString()?.trim().orEmpty().ifBlank { defaultTitle }, url, null)
+                val typedTitle = input.text?.toString()?.trim().orEmpty().ifBlank { defaultTitle }
+                val keepTypedTitle = typedTitle != defaultTitle
+                if (refreshIdentity.isChecked) {
+                    Toast.makeText(this, "正在重新读取网页名称和图标…", Toast.LENGTH_SHORT).show()
+                    refreshCurrentPageIdentity { refreshedTitle, _ ->
+                        val finalTitle = if (keepTypedTitle) typedTitle else refreshedTitle.ifBlank { typedTitle }
+                        createAndPinShortcut(finalTitle, url, null)
+                    }
+                } else {
+                    createAndPinShortcut(typedTitle, url, null)
+                }
             }.show()
     }
 
@@ -1810,8 +1866,9 @@ open class MainActivity : AppCompatActivity() {
         }
         val shortcutId = "site_${UUID.randomUUID()}"
         val iconPath = storedIconPath
+            ?: lastFavicon?.let { saveShortcutIcon(shortcutId, it) }
             ?: database.getWebsiteByUrl(url)?.iconPath
-            ?: saveShortcutIcon(shortcutId, lastFavicon ?: SiteIdentityHelper.createFallbackIcon(this, title, url))
+            ?: saveShortcutIcon(shortcutId, SiteIdentityHelper.createFallbackIcon(this, title, url))
         val shortcut = WebsiteShortcut(
             id = 0,
             shortcutId = shortcutId,
@@ -1947,7 +2004,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun handleMainRendererGone(tab: BrowserTab, detail: RenderProcessGoneDetail): Boolean {
-        val active = tab === activeWeb
+        val active = isActiveTab(tab)
         val wasShortcut = shortcutMode
         val wasFullscreen = fullscreen
         if (fileChooserPage === tab) cancelWebFileChooser()
@@ -1990,7 +2047,7 @@ open class MainActivity : AppCompatActivity() {
         status: CefriumRendererTerminationStatus,
         errorCode: Int
     ) {
-        val active = tab === activeWeb
+        val active = isActiveTab(tab)
         val brokenUrl = tabUrls.remove(tab)
         if (fileChooserPage === tab) cancelWebFileChooser()
         if (clearancePage === tab) clearancePage = null
@@ -2245,7 +2302,7 @@ open class MainActivity : AppCompatActivity() {
                 denyPendingCefriumPermission(tab)
             }
             .setPositiveButton("允许") { _, _ ->
-                if (pendingCefriumPermissionRequest !== request || tab !== activeWeb || !browserVisible) {
+                if (pendingCefriumPermissionRequest !== request || !isActiveTab(tab) || !browserVisible) {
                     runCatching { request.deny() }
                     if (pendingCefriumPermissionRequest === request) {
                         pendingCefriumPermissionRequest = null
@@ -2683,14 +2740,199 @@ open class MainActivity : AppCompatActivity() {
         Thread { site.folder.deleteRecursively() }.start()
     }
 
+    private fun readLocalIdentity(url: String, fallback: String): LocalIdentity.Info? {
+        localSites.identity(url, fallback)?.let { return it }
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("file", ignoreCase = true)) return null
+        val file = runCatching { File(uri.path.orEmpty()).canonicalFile }.getOrNull() ?: return null
+        val root = file.parentFile ?: return null
+        if (!file.isFile) return null
+        return runCatching { LocalIdentity.read(root, file.name, fallback) }.getOrNull()
+    }
+
+    private fun decodeLocalIdentity(info: LocalIdentity.Info?): Bitmap? {
+        if (info == null) return null
+        for (file in info.iconCandidates) {
+            val bitmap = runCatching {
+                file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }
+                    ?.let { decodeIconSampled(it, 192, 192) }
+            }.getOrNull()
+            if (bitmap != null) return bitmap
+        }
+        for (data in info.dataIcons) {
+            val bitmap = runCatching { SiteIdentityHelper.decodeDataUrl(data) }.getOrNull()
+            if (bitmap != null) return bitmap
+        }
+        return null
+    }
+
+    private fun isCurrentPage(tab: BrowserTab, url: String): Boolean =
+        !isDestroyed && isActiveTab(tab) && (tab.url ?: tabUrls[tab]) == url
+
+    private fun applyRefreshedIdentity(
+        tab: BrowserTab,
+        url: String,
+        title: String,
+        bitmap: Bitmap?,
+        onComplete: ((String, Bitmap?) -> Unit)? = null
+    ) {
+        if (!isCurrentPage(tab, url)) return
+        val resolvedTitle = title.trim().take(160).ifBlank {
+            SiteIdentityHelper.cleanDisplayName(lastPageTitle, url)
+        }
+        if (resolvedTitle.isNotBlank()) lastPageTitle = resolvedTitle
+        if (bitmap != null) {
+            lastFavicon = bitmap
+            tab.setFavicon(bitmap)
+        }
+
+        val saved = database.getWebsiteByUrl(url)
+        if (saved != null) {
+            val iconPath = bitmap?.let { saveWebsiteIcon("site_" + saved.id, it) } ?: saved.iconPath
+            database.upsertWebsite(saved.copy(title = resolvedTitle.ifBlank { saved.title }, iconPath = iconPath))
+        }
+        database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
+            val iconPath = bitmap?.let { saveShortcutIcon(shortcut.shortcutId, it) } ?: shortcut.iconPath
+            val updated = shortcut.copy(
+                title = resolvedTitle.ifBlank { shortcut.title },
+                iconPath = iconPath
+            )
+            database.upsertShortcut(updated)
+            if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this, updated) }
+        }
+        if (!browserVisible) refreshHome()
+        onComplete?.invoke(resolvedTitle, bitmap)
+    }
+
+    private fun refreshCurrentPageIdentity(onComplete: ((String, Bitmap?) -> Unit)? = null) {
+        if (!::activeWeb.isInitialized) return
+        val tab = activeWeb
+        val url = (tab.url ?: tabUrls[tab]).orEmpty()
+        if (url.isBlank() || url == "about:blank") {
+            Toast.makeText(this, "当前页面尚未加载，无法读取名称和图标。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val fallback = SiteIdentityHelper.cleanDisplayName(lastPageTitle, url)
+        val localInfo = readLocalIdentity(url, fallback)
+        val localTitle = localInfo?.title?.takeIf { it.isNotBlank() } ?: fallback
+        val localBitmap = decodeLocalIdentity(localInfo)
+        val localIconUrls = localInfo?.iconCandidates.orEmpty().mapNotNull { localSites.assetUrl(url, it) }
+        val completionDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
+        val completeOnce: (String, Bitmap?) -> Unit = { title, bitmap ->
+            if (completionDelivered.compareAndSet(false, true)) onComplete?.invoke(title, bitmap)
+        }
+
+        if (!tab.isChromium) {
+            val web = tab.webView
+            SiteIdentityHelper.requestPageMeta(web, url) { meta ->
+                if (!isCurrentPage(tab, url)) return@requestPageMeta
+                val title = meta.bestTitle.takeIf { it.isNotBlank() && it != "网页" } ?: localTitle
+                val candidates = (meta.iconUrls + localIconUrls).distinct()
+                SiteIdentityHelper.fetchBestBitmapForPage(web, candidates, url) { bitmap ->
+                    if (!isCurrentPage(tab, url)) return@fetchBestBitmapForPage
+                    val resolved = bitmap ?: localBitmap
+                    applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
+                    Toast.makeText(
+                        this,
+                        if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            return
+        }
+
+        val browser = tab.chromiumBrowser?.takeUnless { it.isClosed() }
+        if (browser == null) {
+            Toast.makeText(this, "当前 Chromium 页面已关闭，请重新打开后再试。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val script = """
+            (function(){
+              var title = String(document.title || '').trim();
+              if (!title) {
+                var meta = document.querySelector('meta[name="application-name"],meta[name="apple-mobile-web-app-title"]');
+                if (meta) title = String(meta.getAttribute('content') || '').trim();
+              }
+              var icons = [];
+              function add(value) {
+                try {
+                  var url = new URL(value, document.baseURI).href;
+                  if (url && icons.indexOf(url) < 0 && icons.length < 16) icons.push(url);
+                } catch(e) {}
+              }
+              Array.prototype.slice.call(document.querySelectorAll('link[rel]')).forEach(function(node){
+                var rel = String(node.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+                if (rel.some(function(value){ return value.indexOf('icon') >= 0; })) add(node.getAttribute('href') || '');
+              });
+              try {
+                if (location.origin && location.origin !== 'null') {
+                  ['/apple-touch-icon.png','/favicon-192.png','/favicon.png','/favicon.ico'].forEach(add);
+                }
+              } catch(e) {}
+              return JSON.stringify({title:title,icons:icons});
+            })();
+        """.trimIndent()
+        tab.evaluateJavascript(script) { raw ->
+            if (!isCurrentPage(tab, url) || browser.isClosed()) return@evaluateJavascript
+            val payload = runCatching {
+                val encoded = JSONArray("[" + raw.orEmpty() + "]").optString(0)
+                JSONObject(encoded)
+            }.getOrNull()
+            val title = payload?.optString("title").orEmpty().ifBlank { localTitle }
+            val icons = payload?.optJSONArray("icons")
+            val candidates = linkedSetOf<String>()
+            localIconUrls.forEach(candidates::add)
+            if (icons != null) {
+                for (i in 0 until minOf(icons.length(), 16)) {
+                    icons.optString(i).takeIf { it.isNotBlank() }?.let(candidates::add)
+                }
+            }
+            val values = candidates.toList().take(16)
+            val dataBitmap = values.firstNotNullOfOrNull { candidate ->
+                if (candidate.startsWith("data:image/", true)) SiteIdentityHelper.decodeDataUrl(candidate) else null
+            }
+            if (dataBitmap != null) {
+                applyRefreshedIdentity(tab, url, title, dataBitmap, completeOnce)
+                Toast.makeText(this, "已重新读取名称和图标", Toast.LENGTH_LONG).show()
+                return@evaluateJavascript
+            }
+            if (values.isEmpty()) {
+                applyRefreshedIdentity(tab, url, title, localBitmap, completeOnce)
+                Toast.makeText(this, if (localBitmap != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标", Toast.LENGTH_LONG).show()
+                return@evaluateJavascript
+            }
+
+            val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+            fun finish(bitmap: Bitmap?) {
+                if (!completed.compareAndSet(false, true)) return
+                runOnUiThread {
+                    if (!isCurrentPage(tab, url)) return@runOnUiThread
+                    val resolved = bitmap ?: localBitmap
+                    applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
+                    Toast.makeText(
+                        this,
+                        if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            values.forEach { candidate ->
+                if (candidate.startsWith("data:", true)) return@forEach
+                runCatching {
+                    browser.downloadImage(candidate, 192) { _, bitmap ->
+                        if (bitmap != null) finish(bitmap)
+                    }
+                }
+            }
+            android.os.Handler(mainLooper).postDelayed({ finish(localBitmap) }, 4500L)
+        }
+    }
+
     private fun localMetadata(folder: File, entry: String, fallback: String): Pair<String, String?> {
         val info = runCatching { LocalIdentity.read(folder, entry, fallback) }
             .getOrElse { return fallback to null }
-        val bitmap = runCatching {
-            info.icon?.takeIf { it.length() <= 2 * 1024 * 1024 }?.let {
-                decodeIconSampled(it, 192, 192)
-            } ?: info.dataIcon?.let(SiteIdentityHelper::decodeDataUrl)
-        }.getOrNull()
+        val bitmap = decodeLocalIdentity(info)
         return info.title to saveWebsiteIcon("local_" + folder.name, bitmap)
     }
 
