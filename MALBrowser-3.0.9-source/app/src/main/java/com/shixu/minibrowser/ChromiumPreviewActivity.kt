@@ -78,7 +78,7 @@ class ChromiumPreviewActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         address = EditText(this).apply {
-            singleLine = true
+            setSingleLine(true)
             textSize = 14f
             hint = "输入完整网址"
             imeOptions = EditorInfo.IME_ACTION_GO
