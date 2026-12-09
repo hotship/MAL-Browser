@@ -1795,7 +1795,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun resolveVisiblePageIdentity(view: WebView, url: String) {
         SiteIdentityHelper.requestPageMeta(view, url) { meta ->
-            if (view !== activeWeb.webView || view.url != url || isDestroyed) return@requestPageMeta
+            if (isDestroyed || activeWeb.isChromium || view !== activeWeb.webView || view.url != url) return@requestPageMeta
             val resolvedTitle = meta.bestTitle.ifBlank { SiteIdentityHelper.cleanDisplayName(lastPageTitle, url) }
             if (resolvedTitle.isNotBlank()) {
                 lastPageTitle = resolvedTitle
@@ -1819,7 +1819,7 @@ open class MainActivity : AppCompatActivity() {
                 urls = meta.iconUrls,
                 referer = url
             ) { bitmap ->
-                if (!isDestroyed && view === activeWeb.webView && view.url == url && bitmap != null) {
+                if (!isDestroyed && !activeWeb.isChromium && view === activeWeb.webView && view.url == url && bitmap != null) {
                     val saved = database.getWebsiteByUrl(url)
                     if (saved != null && saved.iconPath == null) {
                         val path = saveWebsiteIcon("site_" + saved.id, bitmap)
