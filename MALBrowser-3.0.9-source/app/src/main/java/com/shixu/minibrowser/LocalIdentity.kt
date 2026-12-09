@@ -245,15 +245,33 @@ internal object LocalIdentity {
         }
 
         if (manifestFile == null) {
-            // Some exported HTML files contain unusual whitespace/attribute ordering.
-            // Re-scan link elements independently before concluding that no manifest exists.
-            val manifestHref = Regex("""(?is)<link\b[^>]*>""").findAll(head)
-                .mapNotNull { match ->
-                    val values = attrs(match.value)
-                    val rel = values["rel"].orEmpty().lowercase().split(Regex("\\s+"))
-                    values["href"]?.takeIf { "manifest" in rel && it.isNotBlank() }
-                }.firstOrNull()
-            manifestFile = manifestHref?.let { resolveFile(root, htmlBaseDirectory, it, allowedHosts) }
+            // Re-scan manifest links with a separate attribute parser; do not rely on the
+            // favicon tag parser to discover PWA metadata in older/exported HTML.
+            val manifestHref = Regex("""(?is)<link\b[^>]*>""").findAll(head).mapNotNull { match ->
+                val tag = match.value
+                val rel = Regex("""(?i)\brel\s*=\s*(['"])(.*?)\1""")
+                    .find(tag)?.groupValues?.get(2).orEmpty().lowercase()
+                val href = Regex("""(?i)\bhref\s*=\s*(['"])(.*?)\1""")
+                    .find(tag)?.groupValues?.get(2)
+                href?.takeIf { it.isNotBlank() && rel.split(Regex("\\s+")).contains("manifest") }
+            }.firstOrNull()
+            if (!manifestHref.isNullOrBlank()) {
+                manifestFile = resolveFile(root, htmlBaseDirectory, manifestHref, allowedHosts)
+                    ?: runCatching {
+                        val uri = parseUri(manifestHref) ?: return@runCatching null
+                        val path = uri.path.orEmpty()
+                        if (path.isBlank()) return@runCatching null
+                        val candidate = when {
+                            uri.scheme.equals("file", true) -> File(uri)
+                            uri.scheme != null && uri.host.orEmpty().lowercase() in allowedHosts ->
+                                File(root, path.trimStart('/'))
+                            uri.scheme != null || uri.rawAuthority != null -> return@runCatching null
+                            path.startsWith('/') -> File(root, path.trimStart('/'))
+                            else -> File(htmlBaseDirectory, path)
+                        }.canonicalFile
+                        candidate.takeIf { it.isFile && inside(root, it) }
+                    }.getOrNull()
+            }
         }
 
         var manifestName = ""
