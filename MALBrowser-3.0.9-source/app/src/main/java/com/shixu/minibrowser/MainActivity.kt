@@ -67,6 +67,9 @@ import com.shixu.minibrowser.update.UpdateManager
 import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
+import com.cefrium.CefriumDownloadClient
+import com.cefrium.CefriumPermission
+import com.cefrium.CefriumPermissionRequest
 import com.cefrium.CefriumNavigationClient
 import com.cefrium.CefriumNavigationRequest
 import com.cefrium.CefriumRendererTerminationStatus
@@ -148,6 +151,34 @@ open class MainActivity : AppCompatActivity() {
     private var cameraPhotoUri: Uri? = null
     private var pendingFileChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingCefriumPermissionRequest: CefriumPermissionRequest? = null
+    private var pendingCefriumPermissionTab: BrowserTab? = null
+
+    private val cefriumPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val request = pendingCefriumPermissionRequest ?: return@registerForActivityResult
+        val tab = pendingCefriumPermissionTab
+        pendingCefriumPermissionRequest = null
+        pendingCefriumPermissionTab = null
+        if (tab == null || tab !== activeWeb || !browserVisible) {
+            runCatching { request.deny() }
+            return@registerForActivityResult
+        }
+        val granted = request.permissions.all { permission ->
+            when (permission) {
+                CefriumPermission.CAMERA -> permissionGranted(Manifest.permission.CAMERA, results)
+                CefriumPermission.MICROPHONE -> permissionGranted(Manifest.permission.RECORD_AUDIO, results)
+                CefriumPermission.GEOLOCATION ->
+                    permissionGranted(Manifest.permission.ACCESS_FINE_LOCATION, results) ||
+                        permissionGranted(Manifest.permission.ACCESS_COARSE_LOCATION, results)
+                CefriumPermission.NOTIFICATIONS ->
+                    Build.VERSION.SDK_INT < 33 || permissionGranted(Manifest.permission.POST_NOTIFICATIONS, results)
+                else -> false
+            }
+        }
+        runCatching { if (granted) request.grant() else request.deny() }
+    }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -343,6 +374,7 @@ open class MainActivity : AppCompatActivity() {
         cancelWebFileChooser()
         pendingWebPermissionRequest?.deny()
         pendingWebPermissionRequest = null
+        denyPendingCefriumPermission()
         probes.forEach { it.stopLoading(); it.destroy() }
         probes.clear()
         bridges.values.forEach { it.close() }
@@ -597,6 +629,10 @@ open class MainActivity : AppCompatActivity() {
                 request: CefriumNavigationRequest
             ): Boolean {
                 val url = request.url
+                if (localSites.isLocalUrl(url) && !localSites.registerCefrium(browser.profile, url)) {
+                    Toast.makeText(this@MainActivity, "本地网页文件不存在或无法注册，已阻止打开。", Toast.LENGTH_LONG).show()
+                    return true
+                }
                 if (UrlTools.isHttpOrHttps(url) || url.startsWith("about:") ||
                     url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("file:")
                 ) return false
@@ -610,6 +646,7 @@ open class MainActivity : AppCompatActivity() {
                 if (tab !== activeWeb) return
                 pendingWebPermissionRequest?.deny()
                 pendingWebPermissionRequest = null
+                denyPendingCefriumPermission(tab)
                 lastPageTitle = ""
                 lastFavicon = null
                 binding.loadingProgress.visibility = View.VISIBLE
@@ -691,7 +728,7 @@ open class MainActivity : AppCompatActivity() {
                 binding.tabHost.addView(popupTab)
                 configureBrowserTab(popupTab)
                 selectTab(popupTab)
-                if (url.isNotBlank() && url != "about:blank") popup.loadUrl(url)
+                if (url.isNotBlank() && url != "about:blank") popupTab.loadUrl(url)
                 return true
             }
 
@@ -701,6 +738,61 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
                 setFullscreen(fullscreen)
+            }
+
+            override fun onPermissionRequest(browser: CefriumBrowser, request: CefriumPermissionRequest) {
+                if (tab === activeWeb && browserVisible) promptCefriumPermissions(tab, request)
+                else runCatching { request.deny() }
+            }
+
+            override fun onPermissionRequestCanceled(browser: CefriumBrowser, request: CefriumPermissionRequest) {
+                if (pendingCefriumPermissionRequest === request) {
+                    pendingCefriumPermissionRequest = null
+                    pendingCefriumPermissionTab = null
+                }
+            }
+        })
+        browser.setDownloadClient(object : CefriumDownloadClient {
+            private val notified = mutableSetOf<Int>()
+
+            override fun onBeforeDownload(
+                browser: CefriumBrowser,
+                item: CefriumBrowser.DownloadItem,
+                callback: CefriumBrowser.BeforeDownloadCallback
+            ) {
+                val url = item.url.orEmpty()
+                if (!UrlTools.isHttpOrHttps(url) || !item.method.equals("GET", ignoreCase = true)) {
+                    callback.allow(null)
+                    return
+                }
+                runCatching {
+                    browser.profile.cookieManager.getCookie(url) { cookie ->
+                        if (browser.isClosed()) {
+                            runCatching { callback.cancel() }
+                            return@getCookie
+                        }
+                        if (enqueueDownload(url, buildUserAgent(), null, item.mimeType, cookie, useWebViewCookies = false)) {
+                            callback.cancel()
+                        } else {
+                            callback.allow(null)
+                        }
+                    }
+                }.onFailure {
+                    runCatching { callback.allow(null) }
+                }
+            }
+
+            override fun onDownloadUpdated(browser: CefriumBrowser, item: CefriumBrowser.DownloadItem) {
+                if (browser.isClosed() || !notified.add(item.id)) return
+                when {
+                    item.isComplete -> runOnUiThread {
+                        Toast.makeText(this@MainActivity, "下载完成：" + item.suggestedName.orEmpty(), Toast.LENGTH_LONG).show()
+                    }
+                    item.isInterrupted || item.isCanceled -> runOnUiThread {
+                        Toast.makeText(this@MainActivity, "下载未完成：" + item.suggestedName.orEmpty(), Toast.LENGTH_LONG).show()
+                    }
+                    else -> notified.remove(item.id)
+                }
             }
         })
         browser.setPageVisible(tab === activeWeb && browserVisible)
@@ -1852,6 +1944,71 @@ open class MainActivity : AppCompatActivity() {
         return types.isEmpty() || types.any { it == "*/*" || it.startsWith("image/") }
     }
 
+    private fun permissionGranted(permission: String, results: Map<String, Boolean>): Boolean =
+        results[permission] == true ||
+            ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun denyPendingCefriumPermission(tab: BrowserTab? = null) {
+        if (tab == null || pendingCefriumPermissionTab === tab) {
+            pendingCefriumPermissionRequest?.let { runCatching { it.deny() } }
+            pendingCefriumPermissionRequest = null
+            pendingCefriumPermissionTab = null
+        }
+    }
+
+    private fun promptCefriumPermissions(tab: BrowserTab, request: CefriumPermissionRequest) {
+        val wanted = request.permissions
+        val offered = setOf(
+            CefriumPermission.CAMERA,
+            CefriumPermission.MICROPHONE,
+            CefriumPermission.GEOLOCATION,
+            CefriumPermission.NOTIFICATIONS
+        )
+        if (wanted.isEmpty() || wanted.any { it !in offered } ||
+            (CefriumPermission.NOTIFICATIONS in wanted && !BrowserPrefs.webNotifications(this))
+        ) {
+            runCatching { request.deny() }
+            return
+        }
+        denyPendingCefriumPermission()
+        val labels = buildList {
+            if (CefriumPermission.CAMERA in wanted) add("相机")
+            if (CefriumPermission.MICROPHONE in wanted) add("麦克风")
+            if (CefriumPermission.GEOLOCATION in wanted) add("位置")
+            if (CefriumPermission.NOTIFICATIONS in wanted) add("通知")
+        }
+        val origin = request.origin.orEmpty()
+        val host = runCatching { Uri.parse(origin).host }.getOrNull()?.takeIf { it.isNotBlank() } ?: "当前网页"
+        MalDialog(this)
+            .setTitle("网页权限请求")
+            .setMessage(host + " 请求使用" + labels.joinToString("、") + "。是否允许？")
+            .setNegativeButton("拒绝") { _, _ -> runCatching { request.deny() } }
+            .setPositiveButton("允许") { _, _ ->
+                val androidPermissions = buildList {
+                    if (CefriumPermission.CAMERA in wanted) add(Manifest.permission.CAMERA)
+                    if (CefriumPermission.MICROPHONE in wanted) add(Manifest.permission.RECORD_AUDIO)
+                    if (CefriumPermission.GEOLOCATION in wanted) {
+                        add(Manifest.permission.ACCESS_FINE_LOCATION)
+                        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
+                    if (CefriumPermission.NOTIFICATIONS in wanted && Build.VERSION.SDK_INT >= 33) {
+                        add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }.distinct()
+                val missing = androidPermissions.filter {
+                    ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+                }
+                if (missing.isEmpty()) {
+                    runCatching { request.grant() }
+                } else {
+                    pendingCefriumPermissionRequest = request
+                    pendingCefriumPermissionTab = tab
+                    cefriumPermissionLauncher.launch(missing.toTypedArray())
+                }
+            }
+            .show()
+    }
+
     private fun promptWebPermissions(request: PermissionRequest) {
         val requestedLabels = buildList {
             if (PermissionRequest.RESOURCE_VIDEO_CAPTURE in request.resources) add("相机")
@@ -1893,9 +2050,17 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun enqueueDownload(url: String, userAgent: String?, contentDisposition: String?, mimeType: String?) {
+    private fun enqueueDownload(
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        cookieHeader: String? = null,
+        useWebViewCookies: Boolean = true
+    ): Boolean {
         if (!UrlTools.isHttpOrHttps(url)) {
-            Toast.makeText(this, "该下载链接无法直接处理。", Toast.LENGTH_LONG).show(); return
+            Toast.makeText(this, "该下载链接无法直接处理。", Toast.LENGTH_LONG).show()
+            return false
         }
         val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
         val request = DownloadManager.Request(Uri.parse(url)).apply {
@@ -1905,12 +2070,18 @@ open class MainActivity : AppCompatActivity() {
             setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
             userAgent?.takeIf { it.isNotBlank() }?.let { addRequestHeader("User-Agent", it) }
-            CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
+            val cookies = if (useWebViewCookies) CookieManager.getInstance().getCookie(url) else cookieHeader
+            cookies?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
         }
         val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        runCatching { manager.enqueue(request) }
-            .onSuccess { Toast.makeText(this, "已开始下载：$fileName", Toast.LENGTH_SHORT).show() }
-            .onFailure { Toast.makeText(this, "下载启动失败。", Toast.LENGTH_LONG).show() }
+        return runCatching {
+            manager.enqueue(request)
+            Toast.makeText(this, "已开始下载：$fileName", Toast.LENGTH_SHORT).show()
+            true
+        }.getOrElse {
+            Toast.makeText(this, "下载启动失败。", Toast.LENGTH_LONG).show()
+            false
+        }
     }
 
     private fun openExternalScheme(url: String) {
@@ -1984,6 +2155,7 @@ open class MainActivity : AppCompatActivity() {
             activeWeb.onPause()
             pendingWebPermissionRequest?.deny()
             pendingWebPermissionRequest = null
+            denyPendingCefriumPermission(activeWeb)
         }
         val stayImmersive = browserVisible && fullscreen
         activeWeb = page
@@ -2003,6 +2175,7 @@ open class MainActivity : AppCompatActivity() {
         val index = tabs.indexOf(page)
         if (index < 0) return
         if (fileChooserPage === page) cancelWebFileChooser()
+        denyPendingCefriumPermission(page)
         if (tabs.size == 1) {
             createBrowserTab()
         }

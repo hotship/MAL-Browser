@@ -5,6 +5,10 @@ import android.net.Uri
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import com.cefrium.CefriumContentRequest
+import com.cefrium.CefriumContentResponse
+import com.cefrium.CefriumContentServer
+import com.cefrium.CefriumProfile
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FilterInputStream
@@ -15,6 +19,36 @@ import java.util.zip.ZipInputStream
 internal class LocalSites(private val root: File) {
     constructor(context: Context) : this(File(context.filesDir, "local_sites"))
     private val hostPattern = Regex("[0-9a-f-]{36}(?:\\.mal|-mal)\\.invalid")
+
+    fun isLocalUrl(url: String): Boolean = runCatching {
+        hostPattern.matches(Uri.parse(url).host.orEmpty())
+    }.getOrDefault(false)
+
+    /**
+     * Register an imported site as a real HTTPS origin in Cefrium's profile.
+     * Subresources and service workers remain on the same origin; no localhost socket is needed.
+     */
+    fun registerCefrium(profile: CefriumProfile, url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return true
+        val host = uri.host.orEmpty()
+        if (!hostPattern.matches(host)) return true
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val id = host.substringBefore('.').removeSuffix("-mal")
+        if (runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false).not()) return false
+        val base = runCatching { root.canonicalFile }.getOrNull() ?: return false
+        val folder = runCatching { File(root, id).canonicalFile }.getOrNull() ?: return false
+        if (!folder.isDirectory || !folder.path.startsWith(base.path + File.separator)) return false
+
+        val origin = "https://" + host
+        val key = profile.name + "|" + origin
+        if (!registeredCefriumOrigins.add(key)) return true
+        val registered = runCatching {
+            profile.registerContentServer(origin, CefriumLocalSiteServer(folder))
+        }.isSuccess
+        if (!registered) registeredCefriumOrigins.remove(key)
+        return registered
+    }
+
     data class Imported(val folder: File, val entries: List<String>) {
         fun url(entry: String): String = Uri.Builder().scheme("https")
             .authority(folder.name + "-mal.invalid").path("/" + entry).build().toString()
@@ -163,6 +197,53 @@ internal class LocalSites(private val root: File) {
         }.getOrElse { missing() }
     }
 
+    private class CefriumLocalSiteServer(folder: File) : CefriumContentServer {
+        private val base = folder.canonicalFile
+        private val basePrefix = base.path + File.separator
+
+        override fun serve(request: CefriumContentRequest): CefriumContentResponse {
+            val decoded = runCatching { Uri.decode(request.path.orEmpty()) }.getOrNull() ?: return notFound()
+            val raw = decoded.substringBefore('?').substringBefore('#').replace('\\', '/').trimStart('/')
+            val relative = if (raw.isBlank()) "index.html" else raw
+            val parts = relative.split('/')
+            if (relative.length > 2048 || relative.any { it.code == 0 } ||
+                parts.any { it.isBlank() || it == "." || it == ".." }
+            ) return notFound()
+
+            val file = runCatching { File(base, relative).canonicalFile }.getOrNull() ?: return notFound()
+            if (!file.isFile || !file.path.startsWith(basePrefix)) return notFound()
+
+            val extension = file.extension.lowercase()
+            val mime = when (extension) {
+                "js", "mjs" -> "application/javascript"
+                "css" -> "text/css"
+                "html", "htm" -> "text/html"
+                "json", "webmanifest" -> "application/json"
+                "wasm" -> "application/wasm"
+                "svg" -> "image/svg+xml"
+                "mp4" -> "video/mp4"
+                "webm" -> "video/webm"
+                "mp3" -> "audio/mpeg"
+                "ogg", "oga" -> "audio/ogg"
+                "woff" -> "font/woff"
+                "woff2" -> "font/woff2"
+                else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
+            }
+            val response = CefriumContentResponse(mime, file.inputStream())
+                .setContentLength(file.length())
+                .setHeader("Cache-Control", "no-store")
+            if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime == "application/manifest+json") {
+                response.setCharset("utf-8")
+            }
+            return response
+        }
+
+        private fun notFound(): CefriumContentResponse =
+            CefriumContentResponse("text/plain", java.io.ByteArrayInputStream(ByteArray(0)))
+                .setStatus(404, "Not Found")
+                .setCharset("utf-8")
+    }
+
     private fun parseRange(header: String): Pair<Long?, Long?>? {
         if (!header.startsWith("bytes=", ignoreCase = true) || header.length > 64) return null
         val parts = header.substring(6).trim().split('-', limit = 2)
@@ -171,6 +252,10 @@ internal class LocalSites(private val root: File) {
         val start = parts[0].toLongOrNull() ?: if (parts[0].isEmpty()) null else Long.MAX_VALUE
         val end = parts[1].toLongOrNull() ?: if (parts[1].isEmpty()) null else Long.MAX_VALUE
         return start to end
+    }
+
+    companion object {
+        private val registeredCefriumOrigins = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     }
 
     private class RangeInput(input: InputStream, private var remaining: Long) : FilterInputStream(input) {

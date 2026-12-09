@@ -40,6 +40,7 @@ internal class BrowserTab private constructor(
     val webView: WebView
         get() = checkNotNull(legacy) { "This tab uses the Chromium engine, not Android WebView." }
 
+    private val appContext = context.applicationContext
     private var chromiumFavicon: Bitmap? = null
     private var pageScrollListener: (() -> Unit)? = null
 
@@ -66,7 +67,16 @@ internal class BrowserTab private constructor(
     }
 
     fun loadUrl(url: String) {
-        legacy?.loadUrl(url) ?: chromiumBrowser?.takeUnless { it.isClosed() }?.loadUrl(url)
+        if (legacy != null) {
+            legacy.loadUrl(url)
+            return
+        }
+        val browser = chromiumBrowser?.takeUnless { it.isClosed() } ?: return
+        if (!LocalSites(appContext).registerCefrium(browser.profile, url)) {
+            android.widget.Toast.makeText(appContext, "本地网页文件不存在或无法注册，已阻止打开。", android.widget.Toast.LENGTH_LONG).show()
+            return
+        }
+        browser.loadUrl(url)
     }
     fun goBack() {
         if (canGoBack()) legacy?.goBack() ?: chromiumBrowser?.goBack()
