@@ -188,6 +188,11 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!browserDataAvailable()) {
+            Toast.makeText(this, "完整备份正在使用浏览器数据，请从备份界面返回。", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         exportId = savedInstanceState?.getString("local_export_id")
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
@@ -206,9 +211,10 @@ open class MainActivity : AppCompatActivity() {
 
         if (BrowserPrefs.keepAlive(this)) startKeepAliveService()
 
-        val restoredUrl = savedInstanceState?.getString(STATE_CURRENT_URL)?.takeIf(UrlTools::isHttpOrHttps)
-        val wasBrowserVisible = savedInstanceState?.getBoolean("browser_visible", false) == true
-        val session = savedInstanceState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
+        val launchState = savedInstanceState ?: if (this !is ShortcutActivity) takeArchiveSession() else null
+        val restoredUrl = launchState?.getString(STATE_CURRENT_URL)?.takeIf(UrlTools::isHttpOrHttps)
+        val wasBrowserVisible = launchState?.getBoolean("browser_visible", false) == true
+        val session = launchState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
         if (session.isNotEmpty()) {
             session.forEachIndexed { index, url ->
                 val tab = if (index == 0) activeWeb else WebView(this).also {
@@ -220,11 +226,11 @@ open class MainActivity : AppCompatActivity() {
                 tabUrls[tab] = url
                 deferredLoads.add(tab)
             }
-            activeWeb = tabs[savedInstanceState!!.getInt("selected_tab").coerceIn(tabs.indices)]
+            activeWeb = tabs[launchState!!.getInt("selected_tab").coerceIn(tabs.indices)]
             if (!wasBrowserVisible) showHome() else {
                 selectTab(activeWeb)
-                if (savedInstanceState.getBoolean("immersive")) setFullscreen(true)
-                else if (savedInstanceState.getBoolean("pinned_mode")) applyDisplayMode(true)
+                if (launchState.getBoolean("immersive")) setFullscreen(true)
+                else if (launchState.getBoolean("pinned_mode")) applyDisplayMode(true)
             }
         } else if (!restoredUrl.isNullOrBlank() && wasBrowserVisible) {
             shortcutMode = intent.action == ShortcutManagerHelper.ACTION_OPEN_SHORTCUT
@@ -234,7 +240,7 @@ open class MainActivity : AppCompatActivity() {
             } else {
                 openUrl(restoredUrl)
             }
-        } else if (savedInstanceState != null && !wasBrowserVisible) {
+        } else if (launchState != null && !wasBrowserVisible) {
             shortcutMode = false
             showHome()
         } else {
@@ -254,12 +260,14 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (!::binding.isInitialized) return
         setIntent(intent)
         handleLaunchIntent(intent, initialLaunch = false)
     }
 
     override fun onStart() {
         super.onStart()
+        if (!::binding.isInitialized) return
         if (!mainRendererGone) activeWeb.onResume()
         if (BrowserPrefs.keepAlive(this)) {
             runCatching { startService(Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_PAUSE_WEB)) }
@@ -268,6 +276,7 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!::binding.isInitialized) return
         if (!mainRendererGone) applyUserAgentSetting()
         if (!browserVisible) refreshHome()
         applySystemUiMode()
@@ -285,6 +294,10 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
+        if (!::binding.isInitialized) {
+            super.onSaveInstanceState(outState)
+            return
+        }
         if (!mainRendererGone) {
             activeWeb.url?.takeIf(UrlTools::isHttpOrHttps)?.let { outState.putString(STATE_CURRENT_URL, it) }
         }
@@ -300,9 +313,13 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        if (!::binding.isInitialized) {
+            super.onStop()
+            return
+        }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
         CookieManager.getInstance().flush()
-        if (BrowserPrefs.keepAlive(this)) {
+        if (!(application as MinimalBrowserApp).closingForArchive && BrowserPrefs.keepAlive(this)) {
             val url = if (!mainRendererGone) activeWeb.url?.takeIf(UrlTools::isHttpOrHttps) ?: database.getLastUrl() else database.getLastUrl()
             val intent = Intent(this, KeepAliveService::class.java)
                 .setAction(KeepAliveService.ACTION_RESUME_WEB)
@@ -313,6 +330,10 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (!::binding.isInitialized) {
+            super.onDestroy()
+            return
+        }
         binding.root.viewTreeObserver.removeOnDrawListener(edgeDraw)
         edgeHandler.removeCallbacksAndMessages(null)
         cancelWebFileChooser()
@@ -340,6 +361,33 @@ open class MainActivity : AppCompatActivity() {
         }
         database.close()
         super.onDestroy()
+    }
+
+    internal fun saveArchiveSession() {
+        if (!::binding.isInitialized) return
+        val restorable = tabs.mapNotNull { page ->
+            tabUrls[page]?.takeIf(UrlTools::isHttpOrHttps)?.let { page to it }
+        }
+        getSharedPreferences("mal_archive_session", MODE_PRIVATE).edit()
+            .putString("tabs", JSONArray(restorable.map { it.second }).toString())
+            .putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
+            .putBoolean("browser_visible", browserVisible)
+            .putBoolean("immersive", fullscreen)
+            .commit()
+    }
+
+    private fun takeArchiveSession(): Bundle? {
+        val prefs = getSharedPreferences("mal_archive_session", MODE_PRIVATE)
+        val encoded = prefs.getString("tabs", null) ?: return null
+        val urls = runCatching { JSONArray(encoded) }.getOrNull() ?: return null
+        val state = Bundle().apply {
+            putStringArrayList("tab_urls", ArrayList(List(urls.length()) { urls.optString(it) }))
+            putInt("selected_tab", prefs.getInt("selected_tab", 0))
+            putBoolean("browser_visible", prefs.getBoolean("browser_visible", false))
+            putBoolean("immersive", prefs.getBoolean("immersive", false))
+        }
+        prefs.edit().clear().apply()
+        return state
     }
 
     override fun onTrimMemory(level: Int) {

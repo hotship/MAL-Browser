@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import com.shixu.minibrowser.MalDialog
@@ -16,6 +17,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.shixu.minibrowser.backup.BackupManager
 import com.shixu.minibrowser.backup.BackupScheduler
+import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.shixu.minibrowser.backup.SecretStore
 import com.shixu.minibrowser.data.BrowserDatabase
 import com.shixu.minibrowser.databinding.ActivityBackupBinding
@@ -48,6 +50,7 @@ class BackupActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!browserDataAvailable()) { finish(); return }
         binding = ActivityBackupBinding.inflate(layoutInflater)
         setContentView(binding.root)
         database = BrowserDatabase(this)
@@ -96,6 +99,23 @@ class BackupActivity : AppCompatActivity() {
         binding.localSelectSitesButton.setOnClickListener { chooseSites(forGithub = false) }
         binding.localChooseFolderButton.setOnClickListener { chooseFolderLauncher.launch(null) }
         binding.localRestoreButton.setOnClickListener { restoreFileLauncher.launch(arrayOf("*/*")) }
+        val ui = MalUi(this)
+        val group = binding.localRestoreButton.parent as LinearLayout
+        group.addView(ui.action("完整浏览器备份与恢复").apply {
+            setOnClickListener {
+                saveConfig()
+                MalDialog(this@BackupActivity).setTitle("完整浏览器备份")
+                    .setMessage("MAL 会先关闭当前网页，随后打开独立的备份界面。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("继续") { _, _ ->
+                        startActivity(Intent(this@BackupActivity, FullArchiveActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        (application as MinimalBrowserApp).closeForArchive()
+                    }.show()
+            }
+        }, group.indexOfChild(binding.localRestoreButton) + 1, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = ui.dp(9)
+        })
 
         binding.githubAutoSwitch.setOnCheckedChangeListener { _, checked ->
             if (bindingState) return@setOnCheckedChangeListener
@@ -258,12 +278,12 @@ class BackupActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
-        saveConfig()
+        if (::binding.isInitialized) saveConfig()
         super.onPause()
     }
 
     override fun onDestroy() {
-        database.close()
+        if (::database.isInitialized) database.close()
         super.onDestroy()
     }
 
