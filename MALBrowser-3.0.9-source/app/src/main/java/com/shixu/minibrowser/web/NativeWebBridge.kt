@@ -32,7 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class NativeWebBridge(
     context: Context,
     private val webViewProvider: () -> WebView?,
-    private val notificationToggle: () -> Boolean
+    private val notificationToggle: () -> Boolean,
+    private val currentUrlProvider: (() -> String)? = null
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -142,7 +143,7 @@ class NativeWebBridge(
     }
 
     @JavascriptInterface
-    fun currentUrl(): String = webViewProvider()?.url.orEmpty()
+    fun currentUrl(): String = currentUrlProvider?.invoke() ?: webViewProvider()?.url.orEmpty()
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
