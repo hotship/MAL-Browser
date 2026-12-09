@@ -750,8 +750,11 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onPermissionRequest(browser: CefriumBrowser, request: CefriumPermissionRequest) {
                 runOnUiThread {
-                    if (tab === activeWeb && browserVisible) promptCefriumPermissions(tab, request)
-                    else runCatching { request.deny() }
+                    if (!isFinishing && !isDestroyed && tab in tabs && tab === activeWeb && browserVisible) {
+                        promptCefriumPermissions(tab, request)
+                    } else {
+                        runCatching { request.deny() }
+                    }
                 }
             }
 
@@ -2035,6 +2038,9 @@ open class MainActivity : AppCompatActivity() {
                     pendingCefriumPermissionRequest = null
                     pendingCefriumPermissionTab = null
                 }
+            }
+            .setOnCancelListener {
+                denyPendingCefriumPermission(tab)
             }
             .setPositiveButton("允许") { _, _ ->
                 if (pendingCefriumPermissionRequest !== request || tab !== activeWeb || !browserVisible) {
