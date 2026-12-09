@@ -109,6 +109,7 @@ open class MainActivity : AppCompatActivity() {
     private val deferredLoads = mutableSetOf<BrowserTab>()
     private var gridGeneration = 0
     private val tabUrls = mutableMapOf<BrowserTab, String>()
+    private val chromiumMetadataRequestedUrls = mutableMapOf<BrowserTab, String>()
     private val pendingLocalStorageOrigins = mutableSetOf<String>()
 
     private var fullscreen = false
@@ -848,6 +849,7 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onLoadStart(browser: CefriumBrowser, url: String) {
                 if (clearancePage === tab) clearancePage = null
+                chromiumMetadataRequestedUrls.remove(tab)
                 if (url.isNotBlank()) tabUrls[tab] = url
                 if (!isActiveTab(tab)) return
                 pendingWebPermissionRequest?.deny()
@@ -876,6 +878,9 @@ open class MainActivity : AppCompatActivity() {
                     val loadedUrl = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(loadedUrl)) {
                         restorePendingLocalStorage(tab, loadedUrl)
+                    }
+                    if (UrlTools.isHttpOrHttps(loadedUrl) || loadedUrl.startsWith("file:", true)) {
+                        collectChromiumPageMetadata(tab, browser, loadedUrl)
                     }
                 }
                 if (!isActiveTab(tab)) return
@@ -924,42 +929,17 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
                 val pageUrl = browser.url ?: tabUrls[tab] ?: return
-                if (urls.isEmpty()) return
+                if (urls.isEmpty()) {
+                    collectChromiumPageMetadata(tab, browser, pageUrl)
+                    return
+                }
                 SiteIdentityHelper.fetchBestBitmapForChromium(browser, pageUrl, urls) { bitmap ->
-                    if (isDestroyed || browser.isClosed() || browser.url != pageUrl || bitmap == null) return@fetchBestBitmapForChromium
-                    tab.setFavicon(bitmap)
-                    if (isActiveTab(tab)) lastFavicon = bitmap
-                    val saved = database.getWebsiteByUrl(pageUrl)
-                    val quality = if (localSites.isLocalUrl(pageUrl)) 100 else 80
-                    val oldMetadata = siteMetadataRepository.get(pageUrl)
-                    val canReplace = quality >= (oldMetadata?.iconQuality ?: 0)
-                    val path = if (canReplace) saveWebsiteIcon(
-                        saved?.let { "site_" + it.id } ?: "identity_" + Integer.toHexString(pageUrl.hashCode()),
-                        bitmap
-                    ) else null
-                    val metadata = siteMetadataRepository.record(
-                        pageUrl,
-                        title = browser.title,
-                        iconUrl = urls.firstOrNull(),
-                        iconLocalPath = path,
-                        iconSource = "chromium_favicon",
-                        iconQuality = if (canReplace) quality else null,
-                        isLocalSite = localSites.isLocalUrl(pageUrl),
-                        metadataStatus = "icon"
-                    )
-                    if (saved != null) {
-                        database.upsertWebsite(saved.copy(
-                            title = metadata.title?.takeIf { it.isNotBlank() } ?: saved.title,
-                            iconPath = metadata.iconLocalPath ?: saved.iconPath
-                        ))
-                    }
-                    if (path != null && metadata.iconLocalPath == path) {
-                        database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
-                            val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
-                            val updated = shortcut.copy(iconPath = shortcutPath)
-                            database.upsertShortcut(updated)
-                            if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this@MainActivity, updated) }
-                        }
+                    if (bitmap != null) {
+                        persistChromiumIdentity(
+                            tab, browser, pageUrl, bitmap, urls.firstOrNull(),
+                            "chromium_favicon", if (localSites.isLocalUrl(pageUrl)) 100 else 80,
+                            browser.title
+                        )
                     }
                 }
             }
@@ -2047,6 +2027,7 @@ open class MainActivity : AppCompatActivity() {
         if (fileChooserPage === tab) cancelWebFileChooser()
         deferredLoads.remove(tab)
         val brokenUrl = tabUrls.remove(tab)
+        chromiumMetadataRequestedUrls.remove(tab)
         tabs.remove(tab)
         if (clearancePage === tab) clearancePage = null
         if (edgePage === tab) edgePage = null
@@ -2815,6 +2796,108 @@ open class MainActivity : AppCompatActivity() {
 
     private fun discardImport(site: LocalSites.Imported) {
         Thread { site.folder.deleteRecursively() }.start()
+    }
+
+    private fun collectChromiumPageMetadata(
+        tab: BrowserTab,
+        browser: CefriumBrowser,
+        pageUrl: String
+    ) {
+        if (pageUrl.isBlank() || browser.isClosed()) return
+        if (chromiumMetadataRequestedUrls[tab] == pageUrl) return
+        chromiumMetadataRequestedUrls[tab] = pageUrl
+        SiteIdentityHelper.requestChromiumPageMeta(browser, pageUrl) { meta ->
+            if (isDestroyed || browser.isClosed() || browser.url != pageUrl) return@requestChromiumPageMeta
+            val fallback = meta?.bestTitle ?: browser.title.orEmpty()
+            val localInfo = readLocalIdentity(pageUrl, fallback)
+            val title = localInfo?.title?.takeIf { it.isNotBlank() }
+                ?: meta?.bestTitle?.takeIf { it.isNotBlank() }
+                ?: browser.title.orEmpty()
+            val localSite = localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true)
+            siteMetadataRepository.record(
+                pageUrl,
+                title = title,
+                name = meta?.name ?: localInfo?.name,
+                shortName = meta?.shortName ?: localInfo?.shortName,
+                startUrl = meta?.startUrl ?: localInfo?.startUrl,
+                scope = meta?.scope ?: localInfo?.scope,
+                isLocalSite = localSite,
+                localRoot = localInfo?.let { pageUrl.substringBefore("/").takeIf { localSite } },
+                localEntry = if (localSite) Uri.parse(pageUrl).path else null,
+                metadataStatus = "metadata"
+            )
+            val localUrls = localIdentityIconUrls(pageUrl, localInfo)
+            val candidates = (localUrls + meta?.iconUrls.orEmpty()).distinct().take(24)
+            if (candidates.isEmpty()) return@requestChromiumPageMeta
+            val hasLocalIcon = !localInfo?.iconCandidates.isNullOrEmpty()
+            val source = when {
+                hasLocalIcon -> localInfo?.iconSource ?: "local_html"
+                !meta?.name.isNullOrBlank() || !meta?.shortName.isNullOrBlank() -> "web_manifest"
+                else -> "chromium_dom"
+            }
+            val quality = if (hasLocalIcon) 100 else if (source == "web_manifest") 95 else 85
+            SiteIdentityHelper.fetchBestBitmapForChromium(browser, pageUrl, candidates) { bitmap ->
+                if (bitmap != null) {
+                    persistChromiumIdentity(
+                        tab, browser, pageUrl, bitmap, candidates.firstOrNull(), source, quality, title
+                    )
+                }
+            }
+        }
+    }
+
+    private fun persistChromiumIdentity(
+        tab: BrowserTab,
+        browser: CefriumBrowser,
+        pageUrl: String,
+        bitmap: Bitmap,
+        iconUrl: String?,
+        iconSource: String,
+        iconQuality: Int,
+        title: String?
+    ) {
+        if (isDestroyed || browser.isClosed() || browser.url != pageUrl) return
+        val saved = database.getWebsiteByUrl(pageUrl)
+        val oldMetadata = siteMetadataRepository.get(pageUrl)
+        val quality = iconQuality.coerceIn(0, 100)
+        val canReplace = quality >= (oldMetadata?.iconQuality ?: 0)
+        val path = if (canReplace) saveWebsiteIcon(
+            saved?.let { "site_" + it.id } ?: "identity_" + Integer.toHexString(pageUrl.hashCode()),
+            bitmap
+        ) else null
+        val localSite = localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true)
+        val metadata = siteMetadataRepository.record(
+            pageUrl,
+            title = title,
+            iconUrl = iconUrl,
+            iconLocalPath = path,
+            iconSource = iconSource,
+            iconQuality = if (canReplace) quality else null,
+            isLocalSite = localSite,
+            metadataStatus = "icon"
+        )
+        val accepted = path != null && metadata.iconLocalPath == path
+        if (saved != null) {
+            val titleToStore = if (localSites.isLocalUrl(pageUrl) &&
+                saved.title == localIndex.getString(pageUrl, null) && !title.isNullOrBlank()
+            ) title else saved.title
+            database.upsertWebsite(saved.copy(
+                title = titleToStore,
+                iconPath = metadata.iconLocalPath ?: saved.iconPath
+            ))
+        }
+        if (!accepted) return
+        tab.setFavicon(bitmap)
+        if (isActiveTab(tab)) lastFavicon = bitmap
+        database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
+            val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
+            val updated = shortcut.copy(
+                title = if (localSite && !title.isNullOrBlank() && shortcut.title == saved?.title) title else shortcut.title,
+                iconPath = shortcutPath
+            )
+            database.upsertShortcut(updated)
+            if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this, updated) }
+        }
     }
 
     private fun readLocalIdentity(url: String, fallback: String): LocalIdentity.Info? {
