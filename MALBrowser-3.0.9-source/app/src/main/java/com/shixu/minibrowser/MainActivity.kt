@@ -108,6 +108,7 @@ open class MainActivity : AppCompatActivity() {
     private var currentCategory = "未分类"
     private var browserVisible = false
     private var mainRendererGone = false
+    private var chromiumUnavailableForSession = false
     private var lastSystemInsets = Insets.NONE
     // Keyboard inset is tracked separately so edge-to-edge WebView pages can resize above the IME.
     private var lastImeBottom = 0
@@ -532,8 +533,9 @@ open class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("SetJavaScriptEnabled")
-    private fun createBrowserTab(): BrowserTab {
-        val tab = if (BrowserPrefs.chromiumEngineEnabled(this)) {
+    private fun createBrowserTab(forceLegacy: Boolean = false): BrowserTab {
+        val useChromium = !forceLegacy && !chromiumUnavailableForSession && BrowserPrefs.chromiumEngineEnabled(this)
+        val tab = if (useChromium) {
             BrowserTab.chromium(this)
         } else {
             BrowserTab(this, WebView(this))
@@ -1609,6 +1611,44 @@ open class MainActivity : AppCompatActivity() {
         }
         updateNavButtons()
         return true
+    }
+
+    private fun handleChromiumRendererGone(
+        tab: BrowserTab,
+        status: CefriumRendererTerminationStatus,
+        errorCode: Int
+    ) {
+        val active = tab === activeWeb
+        val brokenUrl = tabUrls.remove(tab)
+        if (fileChooserPage === tab) cancelWebFileChooser()
+        if (clearancePage === tab) clearancePage = null
+        if (edgePage === tab) edgePage = null
+        deferredLoads.remove(tab)
+        tabs.remove(tab)
+        pages.forget(tab)
+        bridges.remove(tab)?.close()
+        cefriumBridges.remove(tab)?.close()
+        (tab.parent as? ViewGroup)?.removeView(tab)
+        tab.destroy()
+
+        if (active && !isFinishing && !isDestroyed) {
+            chromiumUnavailableForSession = true
+            browserVisible = false
+            if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
+            activeWeb = createBrowserTab(forceLegacy = true)
+            showHome()
+            val message = "内置 Chromium 渲染进程已停止（$status，代码 $errorCode）。MAL 已自动切回旧版 WebView；原有网站数据仍保留。"
+            binding.root.post {
+                if (!isFinishing && !isDestroyed && !browserVisible) {
+                    MalDialog(this)
+                        .setTitle("已切回旧版内核")
+                        .setMessage(message)
+                        .setPositiveButton("知道了", null)
+                        .show()
+                }
+            }
+        }
+        updateNavButtons()
     }
 
     private fun resolveVisiblePageIdentity(view: WebView, url: String) {
