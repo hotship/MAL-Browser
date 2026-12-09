@@ -15,38 +15,39 @@ jobs:
       - name: Checkout development branch
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 25
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '25'
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Install Android SDK
+      - name: Install Android SDK 37
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          sdkmanager "platform-tools" "platforms;android-37"
 
-      - name: Download official Gradle 9.6.1
+      - name: Download and verify official Gradle 9.7.1
         shell: bash
         run: |
           curl -fL --retry 3 --retry-delay 3 \
-            -o "$RUNNER_TEMP/gradle-9.6.1-bin.zip" \
-            "https://services.gradle.org/distributions/gradle-9.6.1-bin.zip"
-          unzip -q "$RUNNER_TEMP/gradle-9.6.1-bin.zip" -d "$RUNNER_TEMP"
-          "$RUNNER_TEMP/gradle-9.6.1/bin/gradle" --version
+            -o "$RUNNER_TEMP/gradle-9.7.1-bin.zip" \
+            "https://services.gradle.org/distributions/gradle-9.7.1-bin.zip"
+          echo "acd53f1edaf02f1a8ff99879f8a34b302661a057d9b063ae9e35b552f804d20a  $RUNNER_TEMP/gradle-9.7.1-bin.zip" | sha256sum --check
+          unzip -q "$RUNNER_TEMP/gradle-9.7.1-bin.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --version
 
-      - name: Run archive regression tests and assemble debug APK
+      - name: Run archive regression tests and assemble ARM64 debug APK
         working-directory: MALBrowser-3.0.9-source
         run: |
-          "$RUNNER_TEMP/gradle-9.6.1/bin/gradle" --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
+          "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
 
       - name: Upload development APK and test reports
         uses: actions/upload-artifact@v4
         with:
-          name: MAL-3.0.11-development-debug
+          name: MAL-3.0.11-cefrium-arm64-development
           path: |
             MALBrowser-3.0.9-source/app/build/outputs/apk/debug/*.apk
             MALBrowser-3.0.9-source/app/build/reports/tests/testDebugUnitTest/

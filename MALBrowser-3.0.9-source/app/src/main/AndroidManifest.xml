@@ -59,6 +59,11 @@
             android:taskAffinity="${applicationId}.archive" />
 
         <activity
+            android:name=".ChromiumPreviewActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:exported="false" />
+
+        <activity
             android:name=".SiteTestActivity"
             android:exported="false" />
 

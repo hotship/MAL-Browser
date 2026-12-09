@@ -197,6 +197,9 @@ class SettingsActivity : AppCompatActivity() {
                 binding.checkUpdateButton.isEnabled = true
             }
         }
+        binding.chromiumPreviewButton.setOnClickListener {
+            startActivity(Intent(this, ChromiumPreviewActivity::class.java))
+        }
         binding.featureGuideButton.setOnClickListener {
             startActivity(Intent(this, InfoActivity::class.java).putExtra(InfoActivity.EXTRA_MODE, InfoActivity.MODE_FEATURES))
         }

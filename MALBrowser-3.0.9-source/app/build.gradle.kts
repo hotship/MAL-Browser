@@ -1,5 +1,6 @@
 plugins {
     id("com.android.application")
+    id("com.cefrium")
 }
 
 val malKeystoreFile = System.getenv("MAL_KEYSTORE_FILE")
@@ -15,7 +16,7 @@ val malReleaseSigningReady = listOf(
 
 android {
     namespace = "com.shixu.minibrowser"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         // IMPORTANT: Keep this applicationId forever if you want Android updates to retain app/WebView data.
@@ -26,6 +27,10 @@ android {
         versionName = "3.0.11"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
 
         // Public GitHub repository used by the in-app updater.
         buildConfigField("String", "UPDATE_REPOSITORY", "\"hotship/MAL-Browser\"")
@@ -64,6 +69,12 @@ android {
         buildConfig = true
         viewBinding = true
     }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
 }
 
 dependencies {
@@ -72,6 +83,12 @@ dependencies {
     implementation("androidx.appcompat:appcompat:1.8.0")
     implementation("androidx.activity:activity-ktx:1.13.0")
     implementation("androidx.webkit:webkit:1.17.1")
+    implementation("androidx.mediarouter:mediarouter:1.7.0")
+    implementation("androidx.browser:browser:1.8.0")
+
+    // Cefrium 0.23.0: ARM64-only, royalty-free Chromium engine. H.264/AAC codecs are not bundled.
+    implementation("com.cefrium:cefrium-sdk-core:0.23.0")
+    implementation("com.cefrium:cefrium-native-libre-arm64-v8a:0.23.0")
 
     testImplementation("junit:junit:4.13.2")
 }
