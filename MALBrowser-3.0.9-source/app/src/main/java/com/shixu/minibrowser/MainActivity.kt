@@ -2115,6 +2115,10 @@ open class MainActivity : AppCompatActivity() {
                 startUrl = localInfo?.startUrl,
                 scope = localInfo?.scope,
                 isLocalSite = localSite,
+                localRoot = localInfo?.rootPath?.let { rootPath ->
+                    runCatching { File(rootPath).relativeTo(filesDir).invariantSeparatorsPath }.getOrNull()
+                },
+                localEntry = localInfo?.entryPath,
                 metadataStatus = "metadata"
             )
             if (localSites.isLocalUrl(url) && meta.rawTitle.isNotBlank()) {
@@ -2822,8 +2826,10 @@ open class MainActivity : AppCompatActivity() {
                 startUrl = meta?.startUrl ?: localInfo?.startUrl,
                 scope = meta?.scope ?: localInfo?.scope,
                 isLocalSite = localSite,
-                localRoot = localInfo?.let { pageUrl.substringBefore("/").takeIf { localSite } },
-                localEntry = if (localSite) Uri.parse(pageUrl).path else null,
+                localRoot = localInfo?.rootPath?.let { rootPath ->
+                    runCatching { File(rootPath).relativeTo(filesDir).invariantSeparatorsPath }.getOrNull()
+                },
+                localEntry = localInfo?.entryPath ?: if (localSite) Uri.parse(pageUrl).path?.trimStart('/') else null,
                 metadataStatus = "metadata"
             )
             val localUrls = localIdentityIconUrls(pageUrl, localInfo)
@@ -2907,7 +2913,12 @@ open class MainActivity : AppCompatActivity() {
         val file = runCatching { File(uri.path.orEmpty()).canonicalFile }.getOrNull() ?: return null
         val root = file.parentFile ?: return null
         if (!file.isFile) return null
-        return runCatching { LocalIdentity.read(root, file.name, fallback) }.getOrNull()
+        return runCatching {
+            LocalIdentity.read(root, file.name, fallback).copy(
+                rootPath = root.absolutePath,
+                entryPath = file.name
+            )
+        }.getOrNull()
     }
 
     private fun decodeLocalIdentity(info: LocalIdentity.Info?): Bitmap? {
@@ -3095,8 +3106,12 @@ open class MainActivity : AppCompatActivity() {
     )
 
     private fun localMetadata(folder: File, entry: String, fallback: String): LocalMetadataResult {
-        val info = runCatching { LocalIdentity.read(folder, entry, fallback) }.getOrNull()
-            ?: return LocalMetadataResult(fallback, null, null)
+        val info = runCatching {
+            LocalIdentity.read(folder, entry, fallback).copy(
+                rootPath = folder.absolutePath,
+                entryPath = entry
+            )
+        }.getOrNull() ?: return LocalMetadataResult(fallback, null, null)
         val bitmap = decodeLocalIdentity(info)
         return LocalMetadataResult(info.title, saveWebsiteIcon("local_" + folder.name, bitmap), info)
     }

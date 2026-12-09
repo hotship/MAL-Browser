@@ -23,7 +23,9 @@ internal object LocalIdentity {
         val shortName: String,
         val startUrl: String?,
         val scope: String?,
-        val iconCandidates: List<IconCandidate>
+        val iconCandidates: List<IconCandidate>,
+        val rootPath: String? = null,
+        val entryPath: String? = null
     ) {
         val iconSource: String get() = iconCandidates.firstOrNull()?.source ?: "none"
         val iconQuality: Int get() = iconCandidates.firstOrNull()?.quality ?: 0

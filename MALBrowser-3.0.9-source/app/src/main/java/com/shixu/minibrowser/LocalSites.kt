@@ -36,7 +36,13 @@ internal class LocalSites(private val root: File) {
         val relative = Uri.decode(uri.encodedPath.orEmpty()).trimStart('/').ifBlank { "index.html" }
         val entry = runCatching { File(folder, relative).canonicalFile }.getOrNull() ?: return null
         if (!entry.isFile || !entry.path.startsWith(folder.path + File.separator)) return null
-        return runCatching { LocalIdentity.read(folder, entry.relativeTo(folder).invariantSeparatorsPath, fallback) }.getOrNull()
+        val relativeEntry = entry.relativeTo(folder).invariantSeparatorsPath
+        return runCatching {
+            LocalIdentity.read(folder, relativeEntry, fallback).copy(
+                rootPath = folder.absolutePath,
+                entryPath = relativeEntry
+            )
+        }.getOrNull()
     }
 
     fun assetUrl(pageUrl: String, asset: File): String? {
