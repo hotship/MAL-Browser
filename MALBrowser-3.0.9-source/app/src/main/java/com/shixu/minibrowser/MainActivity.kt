@@ -921,7 +921,7 @@ open class MainActivity : AppCompatActivity() {
                     siteMetadataRepository.record(
                         pageUrl,
                         title = title,
-                        isLocalSite = localSites.isLocalUrl(pageUrl),
+                        isLocalSite = localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true),
                         metadataStatus = "title"
                     )
                 }
@@ -937,7 +937,7 @@ open class MainActivity : AppCompatActivity() {
                     if (bitmap != null) {
                         persistChromiumIdentity(
                             tab, browser, pageUrl, bitmap, urls.firstOrNull(),
-                            "chromium_favicon", if (localSites.isLocalUrl(pageUrl)) 100 else 80,
+                            "chromium_favicon", if (localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true)) 100 else 80,
                             browser.title
                         )
                     }
@@ -2121,7 +2121,7 @@ open class MainActivity : AppCompatActivity() {
                 localEntry = localInfo?.entryPath,
                 metadataStatus = "metadata"
             )
-            if (localSites.isLocalUrl(url) && meta.rawTitle.isNotBlank()) {
+            if (localSites.isLocalUrl(url) && localInfo != null) {
                 val site = database.getWebsiteByUrl(url)
                 val indexed = localIndex.getString(url, null)
                 if (site != null && site.title == indexed && indexed != resolvedTitle) {
@@ -2987,7 +2987,7 @@ open class MainActivity : AppCompatActivity() {
             iconLocalPath = candidateIconPath,
             iconSource = iconSource,
             iconQuality = if (canReplaceIcon) normalizedQuality else null,
-            isLocalSite = localSites.isLocalUrl(url),
+            isLocalSite = localSites.isLocalUrl(url) || url.startsWith("file:", true),
             metadataStatus = if (bitmap != null) "resolved" else "title-only"
         )
         val acceptedIcon = canReplaceIcon && candidateIconPath != null &&
