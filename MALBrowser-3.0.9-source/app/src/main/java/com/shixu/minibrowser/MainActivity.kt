@@ -64,6 +64,7 @@ import com.shixu.minibrowser.databinding.ActivityMainBinding
 import com.shixu.minibrowser.service.KeepAliveService
 import com.shixu.minibrowser.shortcut.ShortcutManagerHelper
 import com.shixu.minibrowser.update.UpdateManager
+import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.shixu.minibrowser.web.NativeWebBridge
 import com.shixu.minibrowser.web.SiteIdentityHelper
 import com.shixu.minibrowser.web.UrlTools
@@ -189,7 +190,7 @@ open class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (!browserDataAvailable()) {
-            Toast.makeText(this, "完整备份正在使用浏览器数据，请从备份界面返回。", Toast.LENGTH_LONG).show()
+            startActivity(Intent(this, FullArchiveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             finish()
             return
         }
