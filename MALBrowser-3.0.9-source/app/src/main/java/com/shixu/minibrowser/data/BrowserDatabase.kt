@@ -24,12 +24,14 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         createShortcutTable(db)
         createWebsiteTables(db)
         createShortcutTombstoneTable(db)
+        createSiteMetadataTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // 只做增量迁移，避免升级时破坏 WebView 登录态和已有网页数据。
         if (oldVersion < 2) createWebsiteTables(db)
         if (oldVersion < 3) createShortcutTombstoneTable(db)
+        if (oldVersion < 5) createSiteMetadataTable(db)
         if (oldVersion in 2..3) {
             db.execSQL("ALTER TABLE saved_website ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
             db.execSQL("UPDATE saved_website SET sort_order = id WHERE sort_order = 0")
@@ -87,6 +89,33 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    private fun createSiteMetadataTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS site_metadata (
+                site_key TEXT PRIMARY KEY NOT NULL,
+                original_url TEXT NOT NULL,
+                canonical_url TEXT NOT NULL,
+                start_url TEXT,
+                scope TEXT,
+                title TEXT,
+                name TEXT,
+                short_name TEXT,
+                icon_url TEXT,
+                icon_local_path TEXT,
+                icon_source TEXT,
+                icon_quality INTEGER NOT NULL DEFAULT 0,
+                is_local_site INTEGER NOT NULL DEFAULT 0,
+                local_root TEXT,
+                local_entry TEXT,
+                updated_at INTEGER NOT NULL,
+                metadata_status TEXT NOT NULL DEFAULT 'partial'
+            )
+            """.trimIndent()
+        )
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_site_metadata_updated ON site_metadata(updated_at)")
+    }
+
     private fun createShortcutTombstoneTable(db: SQLiteDatabase) {
         db.execSQL(
             """
@@ -97,6 +126,71 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
     }
+
+    fun upsertSiteMetadata(metadata: SiteMetadata) {
+        val values = ContentValues().apply {
+            put("site_key", metadata.siteKey)
+            put("original_url", metadata.originalUrl)
+            put("canonical_url", metadata.canonicalUrl)
+            putNullable("start_url", metadata.startUrl)
+            putNullable("scope", metadata.scope)
+            putNullable("title", metadata.title)
+            putNullable("name", metadata.name)
+            putNullable("short_name", metadata.shortName)
+            putNullable("icon_url", metadata.iconUrl)
+            putNullable("icon_local_path", metadata.iconLocalPath)
+            putNullable("icon_source", metadata.iconSource)
+            put("icon_quality", metadata.iconQuality)
+            put("is_local_site", if (metadata.isLocalSite) 1 else 0)
+            putNullable("local_root", metadata.localRoot)
+            putNullable("local_entry", metadata.localEntry)
+            put("updated_at", metadata.updatedAt)
+            put("metadata_status", metadata.metadataStatus)
+        }
+        writableDatabase.insertWithOnConflict("site_metadata", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    fun getSiteMetadata(siteKey: String): SiteMetadata? {
+        readableDatabase.query(
+            "site_metadata",
+            SITE_METADATA_COLUMNS,
+            "site_key = ?",
+            arrayOf(siteKey),
+            null,
+            null,
+            null,
+            "1"
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.toSiteMetadata() else null
+        }
+    }
+
+    private fun ContentValues.putNullable(key: String, value: String?) {
+        if (value == null) putNull(key) else put(key, value)
+    }
+
+    private fun android.database.Cursor.toSiteMetadata(): SiteMetadata = SiteMetadata(
+        siteKey = getString(getColumnIndexOrThrow("site_key")),
+        originalUrl = getString(getColumnIndexOrThrow("original_url")),
+        canonicalUrl = getString(getColumnIndexOrThrow("canonical_url")),
+        startUrl = nullableString("start_url"),
+        scope = nullableString("scope"),
+        title = nullableString("title"),
+        name = nullableString("name"),
+        shortName = nullableString("short_name"),
+        iconUrl = nullableString("icon_url"),
+        iconLocalPath = nullableString("icon_local_path"),
+        iconSource = nullableString("icon_source"),
+        iconQuality = getInt(getColumnIndexOrThrow("icon_quality")),
+        isLocalSite = getInt(getColumnIndexOrThrow("is_local_site")) == 1,
+        localRoot = nullableString("local_root"),
+        localEntry = nullableString("local_entry"),
+        updatedAt = getLong(getColumnIndexOrThrow("updated_at")),
+        metadataStatus = getString(getColumnIndexOrThrow("metadata_status"))
+    )
+
+    private fun android.database.Cursor.nullableString(column: String): String? =
+        getColumnIndexOrThrow(column).let { if (isNull(it)) null else getString(it) }
 
     fun inTransaction(action: () -> Unit) {
         val db = writableDatabase
@@ -481,7 +575,12 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "browser.db"
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
+        private val SITE_METADATA_COLUMNS = arrayOf(
+            "site_key", "original_url", "canonical_url", "start_url", "scope", "title", "name",
+            "short_name", "icon_url", "icon_local_path", "icon_source", "icon_quality",
+            "is_local_site", "local_root", "local_entry", "updated_at", "metadata_status"
+        )
         private val SHORTCUT_COLUMNS = arrayOf("id", "shortcut_id", "title", "url", "icon_path", "display_mode", "created_at", "pin_confirmed")
         private val WEBSITE_COLUMNS = arrayOf("id", "title", "url", "icon_path", "category", "created_at", "last_opened_at", "sort_order")
     }
