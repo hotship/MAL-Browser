@@ -307,10 +307,27 @@
             android:orientation="vertical"
             android:padding="16dp">
 
+            <androidx.appcompat.widget.SwitchCompat
+                android:id="@+id/chromiumEngineSwitch"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="新标签使用内置 Chromium 内核（实验）"
+                android:textColor="@color/ink"
+                android:textSize="15sp" />
+
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="独立测试内置 Chromium 内核。预览使用临时无痕会话，不读取或覆盖现有网站登录数据；正式浏览器暂未切换。"
+                android:layout_marginTop="5dp"
+                android:text="仅影响新打开的标签，已有标签不会切换。旧 WebView 网站数据会保留，不会自动删除；部分功能仍在迁移验证中。"
+                android:textColor="@color/muted"
+                android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:text="独立预览使用临时无痕会话，不读取或覆盖现有网站登录数据。"
                 android:textColor="@color/ink"
                 android:textSize="13sp" />
 
