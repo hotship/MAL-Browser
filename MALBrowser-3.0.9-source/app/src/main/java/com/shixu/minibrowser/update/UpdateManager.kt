@@ -11,6 +11,8 @@ import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
 import com.shixu.minibrowser.MalDialog
+import com.shixu.minibrowser.MinimalBrowserApp
+import com.shixu.minibrowser.backup.FullArchiveActivity
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import com.shixu.minibrowser.BuildConfig
@@ -53,6 +55,7 @@ object UpdateManager {
     private const val KEY_DOWNLOAD_ID = "download_id"
     private const val KEY_DOWNLOAD_PATH = "download_path"
     private const val KEY_DOWNLOAD_INFO = "download_info"
+    private const val KEY_PENDING_BACKUP_UPDATE = "pending_backup_update"
     private const val AUTO_CHECK_INTERVAL_MS = 60L * 60L * 1000L
     private const val AUTO_RETRY_AFTER_ERROR_MS = 10L * 60L * 1000L
     private const val PROMPT_REPEAT_INTERVAL_MS = 6L * 60L * 60L * 1000L
@@ -194,14 +197,48 @@ object UpdateManager {
         val body = buildString {
             append("当前版本：${BuildConfig.VERSION_NAME}\n")
             append("最新版本：${info.versionName}\n\n")
-            append(info.changelog.take(1600))
+            append(info.changelog.take(1500))
+            append("\n\n建议更新前先导出完整备份。备份包含旧 WebView 和内置 Chromium 的网站数据，更新后如遇问题可以恢复。")
         }
         MalDialog(activity)
             .setTitle("发现 MAL 新版本")
             .setMessage(body)
             .setNegativeButton("稍后") { dialog, _ -> dialog.dismiss() }
+            .setNeutralButton("先备份数据") { _, _ ->
+                prefs(activity).edit()
+                    .putString(KEY_PENDING_BACKUP_UPDATE, updateInfoToJson(info).toString())
+                    .commit()
+                val started = runCatching {
+                    activity.startActivity(
+                        Intent(activity, FullArchiveActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }.isSuccess
+                if (started) {
+                    (activity.application as MinimalBrowserApp).closeForArchive()
+                } else {
+                    prefs(activity).edit().remove(KEY_PENDING_BACKUP_UPDATE).apply()
+                    Toast.makeText(activity, "无法打开完整备份界面，请从备份中心手动导出。", Toast.LENGTH_LONG).show()
+                }
+            }
             .setPositiveButton("立即更新") { _, _ -> prepareDownload(activity, info) }
             .show()
+    }
+
+    /** Re-open the pending update prompt after the isolated archive activity returns to MAL. */
+    fun resumeUpdateAfterBackup(activity: AppCompatActivity) {
+        if (activity.isFinishing || activity.isDestroyed) return
+        val state = prefs(activity)
+        val pendingJson = state.getString(KEY_PENDING_BACKUP_UPDATE, null) ?: return
+        state.edit().remove(KEY_PENDING_BACKUP_UPDATE).commit()
+        val info = runCatching { updateInfoFromJson(JSONObject(pendingJson)) }.getOrNull() ?: return
+        val localCode = if (Build.VERSION.SDK_INT >= 28) {
+            activity.packageManager.getPackageInfo(activity.packageName, 0).longVersionCode
+        } else {
+            @Suppress("DEPRECATION")
+            activity.packageManager.getPackageInfo(activity.packageName, 0).versionCode.toLong()
+        }
+        if (info.versionCode > localCode) showUpdateDialog(activity, info)
     }
 
 

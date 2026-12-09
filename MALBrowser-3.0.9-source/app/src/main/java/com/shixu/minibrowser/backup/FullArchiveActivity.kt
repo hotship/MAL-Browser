@@ -81,7 +81,7 @@ class FullArchiveActivity : AppCompatActivity() {
                 textSize = 24f
             })
             addView(TextView(context).apply {
-                text = "备份网站列表、设置、本地网页和当前 WebView 的网站数据。备份仅保存到你选择的位置，恢复需要备份密码。"
+                text = "备份网站列表、设置、本地网页、旧 WebView 网站数据和内置 Chromium 网站数据。备份仅保存到你选择的位置，恢复需要备份密码。"
             })
             addView(exportButton)
             addView(restoreButton)

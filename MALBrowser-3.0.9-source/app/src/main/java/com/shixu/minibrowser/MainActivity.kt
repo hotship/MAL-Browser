@@ -323,6 +323,7 @@ open class MainActivity : AppCompatActivity() {
         BackupScheduler.rescheduleAll(this)
         BackupManager.maybeRunAutomaticBackups(this)
         UpdateManager.resumePendingWork(this)
+        UpdateManager.resumeUpdateAfterBackup(this)
         if (UpdateManager.shouldAutoCheck(this)) {
             // Main browser and pinned website sessions both participate in automatic update checks.
             // Shortcut sessions wait a little longer so the website opens first, then the update dialog can appear.
