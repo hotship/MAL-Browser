@@ -14,7 +14,8 @@ import org.json.JSONObject
 internal class CefriumNativeWebBridge(
     context: Context,
     private val browserProvider: () -> CefriumBrowser?,
-    notificationToggle: () -> Boolean
+    notificationToggle: () -> Boolean,
+    private val onPageScroll: () -> Unit = {}
 ) : AutoCloseable {
     private val delegate = NativeWebBridge(
         context = context,
@@ -85,6 +86,10 @@ internal class CefriumNativeWebBridge(
                 "currentUrl" -> JSONObject()
                     .put("ok", true)
                     .put("value", delegate.currentUrl())
+                "pageScroll" -> {
+                    onPageScroll()
+                    JSONObject().put("ok", true)
+                }
                 else -> JSONObject()
                     .put("ok", false)
                     .put("error", "Unknown MAL native method")
@@ -262,6 +267,14 @@ internal class CefriumNativeWebBridge(
               try { alert('MAL 下载失败：' + (err && err.message ? err.message : err)); } catch(_) {}
             }
           };
+
+          var malLastScrollAt = 0;
+          window.addEventListener('scroll', function() {
+            var now = Date.now();
+            if (now - malLastScrollAt < 120) return;
+            malLastScrollAt = now;
+            nativeCall('pageScroll', {}).catch(function(){});
+          }, {passive:true});
 
           function malIsEditableElement(el) {
             if (!el || el.nodeType !== 1) return false;
