@@ -176,6 +176,10 @@ class SiteMigrationActivity : AppCompatActivity() {
             "本地网页文件不会因切换内核而删除，仍保留在本机；但本迁移包不包含本地网页源文件。若要换手机或完整转移大文件，请先到备份中心使用“完整浏览器备份与恢复”。",
             13
         ))
+        content.addView(label(
+            "网站数据会逐个读取，网站数量较多时需要等待；读取失败会在结果中列出。单个迁移包最多 48 MB，数据量较大时建议分批导出。",
+            12
+        ))
 
         riskAccepted = CheckBox(this).apply {
             text = "我已了解迁移限制，并愿意自行决定哪些网站接受迁移风险"

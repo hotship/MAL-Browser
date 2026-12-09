@@ -119,41 +119,44 @@ internal object SiteMigrationArchive {
     }
 
     fun importArchive(context: Context, input: InputStream, password: CharArray): ImportResult {
-        val decrypted = ArchiveEncryption.reader(input.buffered(), password)
-        val buffered = decrypted.buffered()
-        val zip = ZipInputStream(buffered)
         val entries = linkedMapOf<String, String>()
         var totalBytes = 0L
         var entryCount = 0
-        try {
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                require(!entry.isDirectory && entry.name in allowedEntries) {
-                    "迁移包包含不支持的文件：" + entry.name.take(80)
-                }
-                require(++entryCount <= allowedEntries.size) { "迁移包文件数量异常" }
-                require(entry.name !in entries) { "迁移包包含重复文件" }
-                val bytes = ByteArrayOutputStream()
-                val buffer = ByteArray(32 * 1024)
-                var entryBytes = 0L
+        ArchiveEncryption.reader(input.buffered(), password).use { decrypted ->
+            val zip = ZipInputStream(decrypted)
+            try {
                 while (true) {
-                    val count = zip.read(buffer)
-                    if (count < 0) break
-                    entryBytes += count
-                    totalBytes += count
-                    require(entryBytes <= MAX_ENTRY_BYTES && totalBytes <= MAX_TOTAL_BYTES) { "迁移包过大，已停止读取" }
-                    bytes.write(buffer, 0, count)
+                    val entry = zip.nextEntry ?: break
+                    require(!entry.isDirectory && entry.name in allowedEntries) {
+                        "迁移包包含不支持的文件：" + entry.name.take(80)
+                    }
+                    require(++entryCount <= allowedEntries.size) { "迁移包文件数量异常" }
+                    require(entry.name !in entries) { "迁移包包含重复文件" }
+                    val bytes = ByteArrayOutputStream()
+                    val buffer = ByteArray(32 * 1024)
+                    var entryBytes = 0L
+                    while (true) {
+                        val count = zip.read(buffer)
+                        if (count < 0) break
+                        entryBytes += count
+                        totalBytes += count
+                        require(entryBytes <= MAX_ENTRY_BYTES && totalBytes <= MAX_TOTAL_BYTES) {
+                            "迁移包过大，已停止读取"
+                        }
+                        bytes.write(buffer, 0, count)
+                    }
+                    entries[entry.name] = bytes.toString(Charsets.UTF_8.name())
+                    zip.closeEntry()
                 }
-                entries[entry.name] = bytes.toString(Charsets.UTF_8.name())
-                zip.closeEntry()
+                // ZIP stops at its central directory. Consume the GCM terminator before import.
+                val tail = ByteArray(64 * 1024)
+                while (decrypted.read(tail) >= 0) Unit
+            } finally {
+                zip.close()
             }
-            // Drain the authenticated stream before changing the database or pending state.
-            val tail = ByteArray(64 * 1024)
-            while (buffered.read(tail) >= 0) Unit
-        } finally {
-            zip.close()
         }
 
+        require(entries.keys.containsAll(allowedEntries)) { "迁移包内容不完整" }
         val manifest = JSONObject(entries["manifest.json"] ?: error("迁移包缺少清单"))
         check(manifest.optString("schema") == SCHEMA) { "这不是受支持的 MAL 网站迁移包" }
         check(manifest.optInt("version") == 1) { "迁移包版本暂不受支持" }
@@ -194,7 +197,9 @@ internal object SiteMigrationArchive {
                     if (url !in urls) continue
                     val existing = db.getWebsiteByUrl(url)
                     val importedCategory = item.optString("category").trim().ifBlank { "未分类" }
-                    val importedIcon = writeIconBase64(context, item.optString("iconBase64"), "website_icons")
+                    val importedIcon = if (existing?.iconPath == null) {
+                        writeIconBase64(context, item.optString("iconBase64"), "website_icons")
+                    } else null
                     db.upsertWebsite(
                         SavedWebsite(
                             id = existing?.id ?: 0L,
@@ -226,7 +231,9 @@ internal object SiteMigrationArchive {
                     else -> sourceId
                 }
                 val existing = existingByUrl ?: idCollision?.takeIf { it.url == url }
-                val importedIcon = writeIconBase64(context, item.optString("iconBase64"), "shortcut_icons")
+                val importedIcon = if (existing?.iconPath == null) {
+                    writeIconBase64(context, item.optString("iconBase64"), "shortcut_icons")
+                } else null
                 val merged = WebsiteShortcut(
                     id = existing?.id ?: 0L,
                     shortcutId = targetId,

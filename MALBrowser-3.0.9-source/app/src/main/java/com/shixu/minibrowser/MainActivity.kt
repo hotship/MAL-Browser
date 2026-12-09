@@ -645,6 +645,11 @@ open class MainActivity : AppCompatActivity() {
         val state = SiteMigrationArchive.pendingState(this, url) ?: return
         if (state.optBoolean("cookiesApplied")) return
 
+        val origin = state.optString("origin")
+        val sourceUrl = state.optString("url")
+            .takeIf { SiteMigrationArchive.originOf(it) == origin }
+            ?: url
+        var allWritesSucceeded = true
         val cookies = state.optString("cookies")
         if (cookies.isNotBlank()) {
             cookies.split(';').forEach { part ->
@@ -653,12 +658,20 @@ open class MainActivity : AppCompatActivity() {
                 if (separator > 0) {
                     val name = pair.substring(0, separator).trim()
                     val value = pair.substring(separator + 1).trim()
-                    if (name.isNotBlank()) runCatching { browser.setCookie(url, name, value) }
+                    if (name.isNotBlank() && runCatching {
+                        browser.setCookie(sourceUrl, name, value)
+                    }.isFailure) {
+                        allWritesSucceeded = false
+                    }
                 }
             }
-            runCatching { browser.flushCookies() }
+            if (runCatching { browser.flushCookies() }.isFailure) allWritesSucceeded = false
         }
-        SiteMigrationArchive.markCookiesApplied(this, url)
+        if (allWritesSucceeded) {
+            SiteMigrationArchive.markCookiesApplied(this, url)
+        } else {
+            android.util.Log.w("MALMigration", "Cookie restore will be retried for origin " + origin)
+        }
     }
 
     private fun restorePendingLocalStorage(tab: BrowserTab, url: String) {
@@ -784,6 +797,7 @@ open class MainActivity : AppCompatActivity() {
                 request: CefriumNavigationRequest
             ): Boolean {
                 val url = request.url
+                if (UrlTools.isHttpOrHttps(url)) applyPendingCookiesToChromium(tab, url)
                 if (localSites.isLocalUrl(url) && !localSites.registerCefrium(browser.profile, url)) {
                     Toast.makeText(this@MainActivity, "本地网页文件不存在或无法注册，已阻止打开。", Toast.LENGTH_LONG).show()
                     return true
@@ -1027,9 +1041,17 @@ open class MainActivity : AppCompatActivity() {
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
-                return if (UrlTools.isHttpOrHttps(url)) false else {
-                    openExternalScheme(url); true
+                if (UrlTools.isHttpOrHttps(url)) {
+                    if (request.isForMainFrame && tab === activeWeb &&
+                        BrowserPrefs.isChromiumMigratedUrl(this@MainActivity, url)
+                    ) {
+                        openMigratedUrlInChromium(url, forceNew = false, pinnedMode = shortcutMode)
+                        return true
+                    }
+                    return false
                 }
+                openExternalScheme(url)
+                return true
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
