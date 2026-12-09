@@ -306,6 +306,7 @@ open class MainActivity : AppCompatActivity() {
         super.onStart()
         if (!::binding.isInitialized) return
         if (!mainRendererGone) activeWeb.onResume()
+        syncChromiumPageVisibility()
         if (BrowserPrefs.keepAlive(this)) {
             runCatching { startService(Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_PAUSE_WEB)) }
         }
@@ -359,6 +360,7 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
+        syncChromiumPageVisibility(activityVisible = false)
         CookieManager.getInstance().flush()
         if (!(application as MinimalBrowserApp).closingForArchive && BrowserPrefs.keepAlive(this)) {
             val url = if (!mainRendererGone) activeWeb.url?.takeIf(UrlTools::isHttpOrHttps) ?: database.getLastUrl() else database.getLastUrl()
@@ -1072,6 +1074,7 @@ open class MainActivity : AppCompatActivity() {
     private fun applyDisplayMode(shortcutMode: Boolean) {
         this.shortcutMode = shortcutMode
         browserVisible = true
+        syncChromiumPageVisibility()
         releaseHomeGrid()
         binding.homeScreen.visibility = View.GONE
         binding.browserScreen.visibility = View.VISIBLE
@@ -1086,6 +1089,7 @@ open class MainActivity : AppCompatActivity() {
         binding.floatButton.visibility = View.GONE
         shortcutMode = false
         browserVisible = true
+        syncChromiumPageVisibility()
         releaseHomeGrid()
         binding.homeScreen.visibility = View.GONE
         binding.browserScreen.visibility = View.VISIBLE
@@ -1100,10 +1104,22 @@ open class MainActivity : AppCompatActivity() {
         fullscreen = false
         binding.floatButton.visibility = View.GONE
         browserVisible = false
+        syncChromiumPageVisibility()
         binding.browserScreen.visibility = View.GONE
         binding.homeScreen.visibility = View.VISIBLE
         applySystemUiMode()
         refreshHome()
+    }
+
+    /**
+     * Cefrium's page-visibility signal is separate from Android View visibility.
+     * Keep background tabs and the home screen from leaving Chromium renderers visible.
+     */
+    private fun syncChromiumPageVisibility(activityVisible: Boolean = true) {
+        val shouldShow = activityVisible && browserVisible
+        tabs.forEach { tab ->
+            if (tab.isChromium) tab.setPageVisible(shouldShow && tab === activeWeb)
+        }
     }
 
     private fun releaseHomeGrid() {
