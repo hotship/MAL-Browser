@@ -13,6 +13,7 @@ import android.os.Looper
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.WebView
+import com.cefrium.CefriumBrowser
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -26,7 +27,11 @@ object SiteIdentityHelper {
     data class PageMeta(
         val bestTitle: String,
         val rawTitle: String,
-        val iconUrls: List<String>
+        val iconUrls: List<String>,
+        val name: String = "",
+        val shortName: String = "",
+        val startUrl: String? = null,
+        val scope: String? = null
     ) {
         val iconUrl: String?
             get() = iconUrls.firstOrNull()
@@ -155,6 +160,293 @@ object SiteIdentityHelper {
                 }
             }.start()
         }
+    }
+
+    /**
+     * Collects metadata inside the active Chromium document. Fetching the manifest from
+     * the page context preserves the browser's origin, cookies and local-site content server.
+     */
+    fun requestChromiumPageMeta(
+        browser: CefriumBrowser,
+        pageUrl: String,
+        onResult: (PageMeta?) -> Unit
+    ) {
+        if (browser.isClosed()) {
+            onResult(null)
+            return
+        }
+        val resultKey = JSONObject.quote("malChromiumMeta_" + System.nanoTime())
+        val script = """
+            (function(){
+              var key = $resultKey;
+              window[key] = null;
+              var done = false;
+              var timer = setTimeout(function(){ finish(null); }, 2600);
+              var payload = {
+                title: String(document.title || '').slice(0,512).trim(),
+                appName: '',
+                appleTitle: '',
+                ogSite: '',
+                ogTitle: '',
+                twitterTitle: '',
+                h1: '',
+                name: '',
+                shortName: '',
+                startUrl: '',
+                scope: '',
+                candidates: [],
+                iconUrls: []
+              };
+              function text(selector, attr) {
+                var node = document.querySelector(selector);
+                if (!node) return '';
+                return String(attr ? node.getAttribute(attr) || '' : node.textContent || '').trim();
+              }
+              function absolute(value, base) {
+                try { return value ? new URL(value, base || document.baseURI).href : ''; }
+                catch(e) { return ''; }
+              }
+              function sizeScore(value) {
+                var best = 0;
+                String(value || '').split(/\s+/).forEach(function(part){
+                  var match = part.match(/^(\d+)x(\d+)$/i);
+                  if (match) best = Math.max(best, parseInt(match[1],10) || 0, parseInt(match[2],10) || 0);
+                });
+                return Math.min(best, 4096);
+              }
+              function addIcon(url, score) {
+                if (!url || url.length > 196608 || payload.iconUrls.length >= 24) return;
+                payload.iconUrls.push({url:url,score:score});
+              }
+              function finish(manifest) {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                if (manifest && typeof manifest === 'object') {
+                  payload.name = String(manifest.name || '').trim();
+                  payload.shortName = String(manifest.short_name || '').trim();
+                  payload.startUrl = absolute(manifest.start_url || '', payload.manifestUrl);
+                  payload.scope = absolute(manifest.scope || '', payload.manifestUrl);
+                  (Array.isArray(manifest.icons) ? manifest.icons : []).slice(0,64).forEach(function(icon){
+                    if (!icon || typeof icon !== 'object') return;
+                    var purpose = String(icon.purpose || 'any').toLowerCase().split(/\s+/);
+                    var score = 30000 + sizeScore(icon.sizes);
+                    if (purpose.indexOf('any') >= 0) score += 300;
+                    else if (purpose.indexOf('maskable') >= 0) score += 200;
+                    addIcon(absolute(icon.src || '', payload.manifestUrl), score);
+                  });
+                }
+                payload.candidates = [
+                  payload.title, payload.shortName, payload.name, payload.appleTitle,
+                  payload.appName, payload.ogTitle, payload.ogSite, payload.twitterTitle, payload.h1
+                ];
+                var seen = {};
+                payload.iconUrls = payload.iconUrls
+                  .sort(function(a,b){ return b.score-a.score; })
+                  .map(function(item){ return item.url; })
+                  .filter(function(url){ if (seen[url]) return false; seen[url]=true; return true; });
+                window[key] = JSON.stringify(payload);
+              }
+              payload.appName = text('meta[name="application-name"]','content');
+              payload.appleTitle = text('meta[name="apple-mobile-web-app-title"]','content');
+              payload.ogSite = text('meta[property="og:site_name"]','content');
+              payload.ogTitle = text('meta[property="og:title"]','content');
+              payload.twitterTitle = text('meta[name="twitter:title"]','content');
+              payload.h1 = text('h1', null);
+              payload.manifestUrl = absolute(text('link[rel~="manifest"]','href'));
+              Array.prototype.slice.call(document.querySelectorAll('link[rel]')).forEach(function(node){
+                var rel = String(node.getAttribute('rel') || '').toLowerCase().split(/\s+/);
+                if (!rel.some(function(value){ return value.indexOf('icon') >= 0; })) return;
+                var score = sizeScore(node.getAttribute('sizes'));
+                if (rel.some(function(value){ return value.indexOf('apple-touch-icon') >= 0; })) score += 20000;
+                else if (rel.indexOf('shortcut') >= 0) score += 12000;
+                else score += 10000;
+                addIcon(absolute(node.getAttribute('href') || ''), score);
+              });
+              try {
+                if (location.origin && location.origin !== 'null') {
+                  ['/apple-touch-icon.png','/favicon-192.png','/favicon.png','/favicon.ico'].forEach(function(path){
+                    addIcon(absolute(path), 1000);
+                  });
+                }
+              } catch(e) {}
+              if (!payload.manifestUrl) { finish(null); return; }
+              fetch(payload.manifestUrl, {credentials:'include', cache:'no-store'})
+                .then(function(response){ if (!response.ok) throw new Error('manifest ' + response.status); return response.json(); })
+                .then(function(manifest){ finish(manifest); })
+                .catch(function(){ finish(null); });
+            })();
+        """.trimIndent()
+        val handler = Handler(Looper.getMainLooper())
+        var polls = 0
+        fun collect() {
+            if (browser.isClosed() || browser.url != pageUrl) {
+                onResult(null)
+                return
+            }
+            val read = "(function(){var value=window[$resultKey];if(typeof value==='string')delete window[$resultKey];return value;})()"
+            browser.evaluateJavaScript(read) { raw ->
+                val decoded = decodeJsResult(raw)
+                if (decoded == null) {
+                    if (++polls >= 36) {
+                        onResult(null)
+                    } else {
+                        handler.postDelayed({ collect() }, 100L)
+                    }
+                    return@evaluateJavaScript
+                }
+                val json = runCatching { JSONObject(decoded) }.getOrNull()
+                if (json == null) {
+                    onResult(null)
+                    return@evaluateJavaScript
+                }
+                val candidates = json.optJSONArray("candidates").toStringList()
+                val icons = (json.optJSONArray("iconUrls").toStringList() + defaultIconCandidates(pageUrl)).distinct()
+                val rawTitle = json.optString("title").trim()
+                onResult(
+                    PageMeta(
+                        bestTitle = chooseBestTitle(candidates, pageUrl),
+                        rawTitle = rawTitle,
+                        iconUrls = icons,
+                        name = json.optString("name").trim(),
+                        shortName = json.optString("shortName").trim(),
+                        startUrl = json.optString("startUrl").takeIf(String::isNotBlank),
+                        scope = json.optString("scope").takeIf(String::isNotBlank)
+                    )
+                )
+            }
+        }
+        browser.evaluateJavaScript(script) { collect() }
+    }
+
+    /**
+     * Uses Chromium's image loader first (including formats Android BitmapFactory cannot
+     * decode), then rasterizes candidates in the document for SVG/data-URI and local icons.
+     */
+    fun fetchBestBitmapForChromium(
+        browser: CefriumBrowser,
+        pageUrl: String,
+        urls: List<String>,
+        onResult: (Bitmap?) -> Unit
+    ) {
+        val candidates = urls.map(String::trim)
+            .filter { it.isNotBlank() && it.length <= 196608 }
+            .distinct()
+            .take(16)
+        if (candidates.isEmpty()) {
+            onResult(null)
+            return
+        }
+        val delivered = AtomicBoolean(false)
+        fun finish(bitmap: Bitmap?) {
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+                if (delivered.compareAndSet(false, true)) onResult(bitmap)
+            } else if (browser.isClosed() || browser.url != pageUrl) {
+                if (delivered.compareAndSet(false, true)) onResult(null)
+            }
+        }
+        var index = 0
+        fun tryNext() {
+            if (delivered.get()) return
+            if (browser.isClosed() || browser.url != pageUrl) {
+                finish(null)
+                return
+            }
+            if (index >= candidates.size) {
+                rasterizeChromiumCandidates(browser, pageUrl, candidates) { finish(it) }
+                return
+            }
+            val candidate = candidates[index++]
+            if (candidate.startsWith("data:image/", true)) {
+                val decoded = decodeDataUrl(candidate)
+                if (decoded != null) {
+                    finish(decoded)
+                    return
+                }
+            }
+            runCatching {
+                browser.downloadImage(candidate, 192) { _, bitmap ->
+                    if (bitmap != null) finish(bitmap) else tryNext()
+                }
+            }.onFailure { tryNext() }
+        }
+        tryNext()
+    }
+
+    private fun rasterizeChromiumCandidates(
+        browser: CefriumBrowser,
+        pageUrl: String,
+        urls: List<String>,
+        onResult: (Bitmap?) -> Unit
+    ) {
+        val resultKey = JSONObject.quote("malChromiumIcon_" + System.nanoTime())
+        val encodedUrls = JSONArray().apply { urls.forEach { put(it) } }.toString()
+        val script = """
+            (function(){
+              var key = $resultKey;
+              var urls = $encodedUrls;
+              window[key] = null;
+              var finished = false;
+              function done(value) {
+                if (finished) return;
+                finished = true;
+                window[key] = value || '';
+              }
+              function tryAt(index) {
+                if (index >= urls.length) { done(''); return; }
+                var image = new Image();
+                var timer = setTimeout(function(){ cleanup(); tryAt(index + 1); }, 1800);
+                function cleanup() {
+                  clearTimeout(timer);
+                  image.onload = null;
+                  image.onerror = null;
+                }
+                image.onload = function() {
+                  try {
+                    cleanup();
+                    var width = image.naturalWidth || image.width || 192;
+                    var height = image.naturalHeight || image.height || 192;
+                    var size = 192;
+                    var canvas = document.createElement('canvas');
+                    canvas.width = size;
+                    canvas.height = size;
+                    var context = canvas.getContext('2d');
+                    if (!context) throw new Error('canvas unavailable');
+                    var scale = Math.min(size / Math.max(1,width), size / Math.max(1,height));
+                    var drawWidth = Math.max(1, Math.round(width * scale));
+                    var drawHeight = Math.max(1, Math.round(height * scale));
+                    context.clearRect(0,0,size,size);
+                    context.drawImage(image, Math.round((size-drawWidth)/2), Math.round((size-drawHeight)/2), drawWidth, drawHeight);
+                    done(canvas.toDataURL('image/png'));
+                  } catch(error) {
+                    tryAt(index + 1);
+                  }
+                };
+                image.onerror = function(){ cleanup(); tryAt(index + 1); };
+                image.src = urls[index];
+              }
+              tryAt(0);
+            })();
+        """.trimIndent()
+        val handler = Handler(Looper.getMainLooper())
+        var polls = 0
+        fun collect() {
+            if (browser.isClosed() || browser.url != pageUrl) {
+                onResult(null)
+                return
+            }
+            val read = "(function(){var value=window[$resultKey];if(typeof value==='string')delete window[$resultKey];return value;})()"
+            browser.evaluateJavaScript(read) { raw ->
+                val value = decodeJsResult(raw)
+                if (value == null) {
+                    if (++polls >= 60) onResult(null)
+                    else handler.postDelayed({ collect() }, 100L)
+                } else {
+                    onResult(value.takeIf { it.isNotBlank() && it.length <= 512000 }?.let(::decodeDataUrl))
+                }
+            }
+        }
+        browser.evaluateJavaScript(script) { collect() }
     }
 
     fun fetchBitmapAsync(url: String, onResult: (Bitmap?) -> Unit) {

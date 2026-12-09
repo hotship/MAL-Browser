@@ -31,9 +31,10 @@ class LocalIdentityTest {
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
 
         assertEquals("本地测试页面", info.title)
-        assertTrue(info.iconCandidates.contains(svg.canonicalFile))
-        assertTrue(info.iconCandidates.contains(png.canonicalFile))
-        assertTrue(info.iconCandidates.first() == png.canonicalFile)
+        val files = info.iconCandidates.mapNotNull { it.file }
+        assertTrue(files.contains(svg.canonicalFile))
+        assertTrue(files.contains(png.canonicalFile))
+        assertTrue(info.iconCandidates.first().file == png.canonicalFile)
     }
 
     @Test
@@ -53,9 +54,10 @@ class LocalIdentityTest {
 
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
 
-        assertTrue(info.iconCandidates.contains(rootIcon.canonicalFile))
-        assertTrue(info.iconCandidates.contains(absoluteIcon.canonicalFile))
-        assertFalse(info.iconCandidates.any { it.path.contains("external.example") })
+        val files = info.iconCandidates.mapNotNull { it.file }
+        assertTrue(files.contains(rootIcon.canonicalFile))
+        assertTrue(files.contains(absoluteIcon.canonicalFile))
+        assertFalse(files.any { it.path.contains("external.example") })
     }
 
     @Test
@@ -70,8 +72,9 @@ class LocalIdentityTest {
 
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
 
-        assertTrue(info.iconCandidates.contains(png.canonicalFile))
-        assertTrue(info.iconCandidates.contains(ico.canonicalFile))
+        val files = info.iconCandidates.mapNotNull { it.file }
+        assertTrue(files.contains(png.canonicalFile))
+        assertTrue(files.contains(ico.canonicalFile))
     }
 
     @Test
@@ -95,3 +98,55 @@ class LocalIdentityTest {
         return file
     }
 }
+
+
+    @Test
+    fun manifestIconsResolveRelativeToManifestDirectoryNotHtmlEntry() {
+        val html = write("pages/index.html", """
+            <html><head>
+              <title>本地 PWA</title>
+              <link rel="manifest" href="../pwa/manifest.webmanifest">
+            </head></html>
+        """.trimIndent())
+        val manifest = write("pwa/manifest.webmanifest", """
+            {
+              "name": "完整应用名称",
+              "short_name": "短名称",
+              "start_url": "../pages/index.html",
+              "scope": "../",
+              "icons": [
+                {"src":"icons/app-192.png","sizes":"192x192","type":"image/png","purpose":"any"}
+              ]
+            }
+        """.trimIndent())
+        val icon = write("pwa/icons/app-192.png", "png-placeholder")
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals("本地 PWA", info.title)
+        assertEquals("完整应用名称", info.name)
+        assertEquals("短名称", info.shortName)
+        assertEquals("../pages/index.html", info.startUrl)
+        assertEquals("../", info.scope)
+        assertEquals(icon.canonicalFile, info.iconCandidates.first().file)
+        assertEquals("manifest", info.iconCandidates.first().source)
+    }
+
+    @Test
+    fun htmlBaseHrefAndDataUriIconsArePreserved() {
+        val dataUri = "data:image/png;base64,iVBORw0KGgo="
+        val html = write("site/index.html", """
+            <html><head>
+              <base href="./assets/">
+              <title>Base page</title>
+              <link rel="icon" href="inline.png">
+              <link rel="apple-touch-icon" href="$dataUri">
+            </head></html>
+        """.trimIndent())
+        val inline = write("site/assets/inline.png", "png-placeholder")
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertTrue(info.iconCandidates.any { it.file == inline.canonicalFile })
+        assertTrue(info.iconCandidates.any { it.dataUri == dataUri })
+    }

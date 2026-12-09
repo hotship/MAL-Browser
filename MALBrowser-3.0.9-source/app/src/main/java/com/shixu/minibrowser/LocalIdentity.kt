@@ -5,156 +5,309 @@ import java.net.URI
 import java.nio.charset.Charset
 import org.json.JSONObject
 
+/**
+ * Reads metadata from an imported local site without asking the network.
+ * Every resolved file is confined to the site's own root directory.
+ */
 internal object LocalIdentity {
+    data class IconCandidate(
+        val file: File? = null,
+        val dataUri: String? = null,
+        val source: String,
+        val quality: Int
+    )
+
     data class Info(
         val title: String,
-        val iconCandidates: List<File>,
-        val dataIcons: List<String>
+        val name: String,
+        val shortName: String,
+        val startUrl: String?,
+        val scope: String?,
+        val iconCandidates: List<IconCandidate>
     ) {
-        val icon: File? get() = iconCandidates.firstOrNull()
-        val dataIcon: String? get() = dataIcons.firstOrNull()
+        val iconSource: String get() = iconCandidates.firstOrNull()?.source ?: "none"
+        val iconQuality: Int get() = iconCandidates.firstOrNull()?.quality ?: 0
     }
 
-    private val tag = Regex("""<(?:meta|link)\b[^>]{0,196608}>""", RegexOption.IGNORE_CASE)
-    private val attr = Regex("""([\w:-]{1,64})\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
-    private val titleTag = Regex("""(?is)<title\b[^>]*>([^<]{1,1024})</title\s*>""")
-    private val encoding = Regex("""(?i)charset\s*=\s*["']?([\w-]+)""")
+    private data class IconEntry(val candidate: IconCandidate, val key: String)
 
-    private fun prefix(file: File, limit: Int): ByteArray = file.inputStream().use { stream ->
+    private val tagRegex = Regex("""<(?:meta|link|base)\b[^>]{0,65536}>""", RegexOption.IGNORE_CASE)
+    private val attrRegex = Regex("""([\w:-]{1,64})\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
+    private val titleRegex = Regex("""(?is)<title\b[^>]*>(.*?)</title\s*>""")
+    private val charsetRegex = Regex("""(?i)charset\s*=\s*["']?([\w-]+)""")
+
+    private fun readPrefix(file: File, limit: Int): ByteArray = file.inputStream().use { input ->
         val buffer = ByteArray(minOf(file.length(), limit.toLong()).toInt())
         var offset = 0
         while (offset < buffer.size) {
-            val read = stream.read(buffer, offset, buffer.size - offset)
-            if (read < 0) break
-            offset += read
+            val count = input.read(buffer, offset, buffer.size - offset)
+            if (count < 0) break
+            offset += count
         }
         if (offset == buffer.size) buffer else buffer.copyOf(offset)
     }
 
-    private fun asset(root: File, base: File, ref: String): File? = runCatching {
-        val value = ref.trim()
-        if (value.isBlank() || value.startsWith("data:", true) || value.startsWith("javascript:", true)) return null
-        val parsed = URI(value.replace(" ", "%20"))
-        val path = when {
-            parsed.scheme.equals("file", true) -> {
-                val file = File(parsed).canonicalFile
-                return file.takeIf { it.isFile && it.path.startsWith(root.canonicalPath + File.separator) }
-            }
-            parsed.isAbsolute -> {
-                val host = parsed.host.orEmpty().lowercase()
-                val localHosts = setOf(root.name.lowercase() + "-mal.invalid", root.name.lowercase() + ".mal.invalid")
-                if (!parsed.scheme.equals("https", true) && !parsed.scheme.equals("http", true)) return null
-                if (host !in localHosts) return null
-                parsed.path ?: return null
-            }
-            parsed.rawAuthority != null -> return null
-            else -> parsed.path ?: return null
+    private fun attrs(tag: String): Map<String, String> =
+        attrRegex.findAll(tag).associate { match ->
+            val value = listOf(
+                match.groupValues[2], match.groupValues[3], match.groupValues[4]
+            ).firstOrNull { it.isNotEmpty() }.orEmpty()
+            match.groupValues[1].lowercase() to value
         }
+
+    private fun inside(root: File, file: File): Boolean {
+        val rootPath = root.canonicalFile.path
+        val filePath = file.canonicalFile.path
+        return filePath == rootPath || filePath.startsWith(rootPath + File.separator)
+    }
+
+    private fun parseUri(value: String): URI? =
+        runCatching { URI(value.trim().replace(" ", "%20")) }.getOrNull()
+
+    private fun localHosts(root: File): Set<String> = setOf(
+        root.name.lowercase() + "-mal.invalid",
+        root.name.lowercase() + ".mal.invalid"
+    )
+
+    private fun resolveFile(
+        root: File,
+        baseDirectory: File,
+        reference: String,
+        allowedHosts: Set<String>
+    ): File? = runCatching {
+        val value = reference.trim()
+        if (value.isBlank() || value.startsWith("#") ||
+            value.startsWith("data:", true) || value.startsWith("javascript:", true)
+        ) return null
+        val uri = parseUri(value) ?: return null
+        val path = uri.path.orEmpty()
         if (path.isBlank()) return null
-        val file = if (path.startsWith('/')) File(root, path.trimStart('/')) else File(base.parentFile, path)
-        file.canonicalFile.takeIf {
-            it.isFile && it.path.startsWith(root.canonicalPath + File.separator)
-        }
+        val candidate = when {
+            uri.scheme.equals("file", true) -> File(uri)
+            uri.scheme != null -> {
+                if ((!uri.scheme.equals("http", true) && !uri.scheme.equals("https", true)) ||
+                    uri.host.orEmpty().lowercase() !in allowedHosts
+                ) return null
+                File(root, path.trimStart('/'))
+            }
+            uri.rawAuthority != null -> return null
+            path.startsWith('/') -> File(root, path.trimStart('/'))
+            else -> File(baseDirectory, path)
+        }.canonicalFile
+        candidate.takeIf { it.isFile && inside(root, it) }
     }.getOrNull()
 
-    fun read(root: File, entry: String, fallback: String): Info {
+    private fun resolveBaseDirectory(
+        root: File,
+        html: File,
+        reference: String?,
+        allowedHosts: Set<String>
+    ): File {
+        val default = html.parentFile ?: root
+        val value = reference?.trim().orEmpty()
+        if (value.isBlank()) return default
+        return runCatching {
+            val uri = parseUri(value) ?: return default
+            val path = uri.path.orEmpty()
+            if (path.isBlank()) return default
+            val candidate = when {
+                uri.scheme.equals("file", true) -> File(uri)
+                uri.scheme != null -> {
+                    if ((!uri.scheme.equals("http", true) && !uri.scheme.equals("https", true)) ||
+                        uri.host.orEmpty().lowercase() !in allowedHosts
+                    ) return default
+                    File(root, path.trimStart('/'))
+                }
+                uri.rawAuthority != null -> return default
+                path.startsWith('/') -> File(root, path.trimStart('/'))
+                else -> File(default, path)
+            }.canonicalFile
+            if (!inside(root, candidate)) return default
+            val directory = if (path.endsWith('/') || candidate.isDirectory) candidate else candidate.parentFile
+            directory?.takeIf { inside(root, it) } ?: default
+        }.getOrDefault(default)
+    }
+
+    private fun decodeEntities(value: String): String {
+        var result = value
+            .replace("&amp;", "&", true)
+            .replace("&lt;", "<", true)
+            .replace("&gt;", ">", true)
+            .replace("&quot;", "\"", true)
+            .replace("&#39;", "'", true)
+            .replace("&apos;", "'", true)
+        val numeric = Regex("&#(x[0-9a-fA-F]+|[0-9]+);")
+        result = numeric.replace(result) { match ->
+            val token = match.groupValues[1]
+            val code = if (token.startsWith("x", true)) token.drop(1).toIntOrNull(16) else token.toIntOrNull()
+            code?.takeIf { it in 0..0x10ffff }?.let { String(Character.toChars(it)) } ?: match.value
+        }
+        return result
+    }
+
+    private fun sizeScore(value: String): Int =
+        Regex("""(\d+)x(\d+)""", RegexOption.IGNORE_CASE).findAll(value)
+            .map { maxOf(it.groupValues[1].toIntOrNull() ?: 0, it.groupValues[2].toIntOrNull() ?: 0) }
+            .maxOrNull()?.coerceAtMost(4096) ?: 0
+
+    fun read(rootDirectory: File, entry: String, fallback: String): Info {
+        val root = rootDirectory.canonicalFile
         val html = File(root, entry).canonicalFile
-        require(html.isFile && html.path.startsWith(root.canonicalPath + File.separator))
-        val bytes = prefix(html, 256 * 1024)
-        val declared = encoding.find(String(bytes, 0, minOf(4096, bytes.size), Charsets.ISO_8859_1))?.groupValues?.get(1)
+        require(html.isFile && inside(root, html)) { "本地网页入口不在网站目录内" }
+
+        val bytes = readPrefix(html, 512 * 1024)
+        val declaredCharset = charsetRegex.find(
+            String(bytes, 0, minOf(4096, bytes.size), Charsets.ISO_8859_1)
+        )?.groupValues?.get(1)
         val charset = when {
             bytes.size >= 2 && bytes[0] == 0xff.toByte() && bytes[1] == 0xfe.toByte() -> Charsets.UTF_16LE
             bytes.size >= 2 && bytes[0] == 0xfe.toByte() && bytes[1] == 0xff.toByte() -> Charsets.UTF_16BE
-            else -> runCatching { Charset.forName(declared ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
+            else -> runCatching { Charset.forName(declaredCharset ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
         }
-        val head = String(bytes, charset).substringBefore("</head>")
-        var title = titleTag.find(head)?.groupValues?.get(1)?.trim().orEmpty()
-        val files = linkedMapOf<String, Pair<File, Int>>()
-        val dataIcons = linkedSetOf<String>()
-        var manifest: File? = null
+        val document = String(bytes, charset)
+        val head = document.substringBefore("</head>", document)
+        val allowedHosts = localHosts(root)
+        val tagMatches = tagRegex.findAll(head).take(512).map { it.value to attrs(it.value) }.toList()
 
-        fun addIcon(ref: String, score: Int) {
-            if (ref.startsWith("data:image/", true)) {
-                if (ref.length <= 512_000) dataIcons.add(ref)
+        val titleFromHtml = titleRegex.find(head)?.groupValues?.get(1)
+            ?.replace(Regex("<[^>]+>"), "")
+            ?.let(::decodeEntities)
+            ?.trim().orEmpty()
+        val meta = tagMatches.map { it.second }
+        val appName = meta.firstNotNullOfOrNull { values ->
+            values["content"]?.takeIf {
+                it.isNotBlank() && values["name"]?.lowercase() in
+                    setOf("application-name", "apple-mobile-web-app-title")
+            }
+        }.orEmpty()
+
+        val baseHref = tagMatches.firstOrNull { (_, values) ->
+            val marker = tagRegex.find(head)?.value.orEmpty()
+            marker.startsWith("<base", true) && values["href"] != null
+        }?.second?.get("href")
+        val htmlBaseDirectory = resolveBaseDirectory(root, html, baseHref, allowedHosts)
+
+        val files = linkedMapOf<String, IconEntry>()
+        val dataIcons = linkedMapOf<String, IconEntry>()
+        var manifestFile: File? = null
+
+        fun addIcon(reference: String, baseDirectory: File, quality: Int, source: String) {
+            val value = reference.trim()
+            if (value.startsWith("data:image/", true)) {
+                if (value.length <= 512_000) {
+                    val candidate = IconCandidate(dataUri = value, source = source, quality = quality)
+                    val previous = dataIcons[value]
+                    if (previous == null || quality > previous.candidate.quality) {
+                        dataIcons[value] = IconEntry(candidate, value)
+                    }
+                }
                 return
             }
-            asset(root, html, ref)?.let { file ->
-                val key = file.canonicalPath
-                val previous = files[key]
-                if (previous == null || score > previous.second) files[key] = file to score
+            val file = resolveFile(root, baseDirectory, value, allowedHosts) ?: return
+            val key = file.canonicalPath
+            val candidate = IconCandidate(file = file, source = source, quality = quality)
+            val previous = files[key]
+            if (previous == null || quality > previous.candidate.quality) {
+                files[key] = IconEntry(candidate, key)
             }
         }
 
-        for (match in tag.findAll(head).take(256)) {
-            val attrs = attr.findAll(match.value).associate {
-                it.groupValues[1].lowercase() to it.groupValues.drop(2).firstOrNull(String::isNotEmpty).orEmpty()
+        for ((tag, values) in tagMatches) {
+            if (!tag.startsWith("<link", true)) continue
+            val rel = values["rel"].orEmpty().lowercase().split(Regex("\\s+")).filter(String::isNotBlank)
+            val href = values["href"]?.takeIf(String::isNotBlank) ?: continue
+            if (rel.any { it == "manifest" }) {
+                if (manifestFile == null) {
+                    manifestFile = resolveFile(root, htmlBaseDirectory, href, allowedHosts)
+                }
+                continue
             }
-            val relTokens = attrs["rel"].orEmpty().lowercase().split(Regex("\\s+")).filter(String::isNotBlank)
-            if (title.isEmpty() && attrs["name"] in listOf("application-name", "apple-mobile-web-app-title")) {
-                title = attrs["content"].orEmpty()
-            }
-            val href = attrs["href"]
-            if (href != null && relTokens.any { it.contains("icon") }) {
-                val sizes = Regex("(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).findAll(attrs["sizes"].orEmpty())
-                    .map { maxOf(it.groupValues[1].toIntOrNull() ?: 0, it.groupValues[2].toIntOrNull() ?: 0) }
-                    .maxOrNull() ?: 0
-                val relScore = when {
-                    relTokens.any { it.contains("apple-touch-icon") } -> 20_000
-                    relTokens.any { it == "shortcut" } -> 12_000
+            if (rel.any { it.contains("icon") }) {
+                val source = when {
+                    rel.any { it.contains("apple-touch-icon") } -> "html_apple_touch_icon"
+                    rel.any { it == "shortcut" } -> "html_shortcut_icon"
+                    else -> "html_icon"
+                }
+                val baseScore = when (source) {
+                    "html_apple_touch_icon" -> 20_000
+                    "html_shortcut_icon" -> 12_000
                     else -> 10_000
                 }
                 val typeScore = when {
-                    href.endsWith(".png", true) || href.endsWith(".webp", true) -> 900
-                    href.endsWith(".jpg", true) || href.endsWith(".jpeg", true) -> 800
-                    href.endsWith(".ico", true) -> 700
-                    href.endsWith(".svg", true) || href.startsWith("data:image/svg", true) -> 100
+                    values["type"].orEmpty().contains("png", true) -> 900
+                    values["type"].orEmpty().contains("webp", true) -> 850
+                    values["type"].orEmpty().contains("jpeg", true) -> 800
+                    values["type"].orEmpty().contains("icon", true) -> 700
+                    values["type"].orEmpty().contains("svg", true) -> 600
                     else -> 500
                 }
-                addIcon(href, relScore + sizes.coerceAtMost(4096) + typeScore)
+                addIcon(href, htmlBaseDirectory, baseScore + sizeScore(values["sizes"].orEmpty()) + typeScore, source)
             }
-            if (href != null && relTokens.any { it == "manifest" }) manifest = asset(root, html, href)
         }
 
-        manifest?.takeIf { it.length() <= 256 * 1024 }?.let { file ->
+        var manifestName = ""
+        var manifestShortName = ""
+        var manifestStartUrl: String? = null
+        var manifestScope: String? = null
+        manifestFile?.takeIf { it.length() <= 512 * 1024 }?.let { manifest ->
             runCatching {
-                val json = JSONObject(String(prefix(file, 256 * 1024), Charsets.UTF_8))
-                if (title.isBlank()) title = json.optString("name").ifBlank { json.optString("short_name") }
+                val json = JSONObject(String(readPrefix(manifest, 512 * 1024), Charsets.UTF_8))
+                manifestName = json.optString("name").trim()
+                manifestShortName = json.optString("short_name").trim()
+                manifestStartUrl = json.optString("start_url").trim().takeIf(String::isNotBlank)
+                manifestScope = json.optString("scope").trim().takeIf(String::isNotBlank)
                 val icons = json.optJSONArray("icons")
-                if (icons != null) for (i in 0 until minOf(icons.length(), 64)) {
-                    val item = icons.optJSONObject(i) ?: continue
-                    val src = item.optString("src").trim()
-                    if (src.isBlank()) continue
-                    val sizes = Regex("(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).findAll(item.optString("sizes"))
-                        .map { maxOf(it.groupValues[1].toIntOrNull() ?: 0, it.groupValues[2].toIntOrNull() ?: 0) }
-                        .maxOrNull() ?: 0
-                    addIcon(src, 8_000 + sizes.coerceAtMost(4096))
+                val manifestDirectory = manifest.parentFile ?: root
+                if (icons != null) {
+                    for (index in 0 until minOf(icons.length(), 64)) {
+                        val item = icons.optJSONObject(index) ?: continue
+                        val src = item.optString("src").trim()
+                        if (src.isBlank()) continue
+                        val purpose = item.optString("purpose", "any").lowercase().split(Regex("\\s+"))
+                        val purposeScore = when {
+                            "any" in purpose -> 300
+                            "maskable" in purpose -> 200
+                            else -> 100
+                        }
+                        val score = 30_000 + sizeScore(item.optString("sizes")) + purposeScore
+                        addIcon(src, manifestDirectory, score, "manifest")
+                    }
                 }
             }
         }
 
+        // Browser-compatible fallback: a root favicon belongs to the origin, not to a nested entry.
         listOf(
             "apple-touch-icon.png",
-            "apple-touch-icon-precomposed.png",
             "android-chrome-512x512.png",
             "android-chrome-192x192.png",
             "favicon-192.png",
             "favicon-96.png",
             "favicon-32x32.png",
-            "favicon-16x16.png",
             "favicon.png",
             "favicon.ico",
             "favicon.svg"
         ).forEachIndexed { index, name ->
-            addIcon(name, 1000 - index)
-            addIcon("/" + name, 900 - index)
+            addIcon(name, root, 1_000 - index, "fallback_file")
         }
 
-        title = title.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-            .replace("&quot;", "\"").replace("&#39;", "'")
+        val candidates = (files.values + dataIcons.values)
+            .sortedByDescending { it.candidate.quality }
+            .map { it.candidate }
+
+        val shortName = decodeEntities(manifestShortName).trim()
+        val name = decodeEntities(manifestName).trim()
+        val title = decodeEntities(titleFromHtml).trim().ifBlank {
+            shortName.ifBlank { name.ifBlank { decodeEntities(appName).trim().ifBlank { fallback } } }
+        }.take(160)
+
         return Info(
-            title = title.trim().ifBlank { fallback }.take(160),
-            iconCandidates = files.values.sortedByDescending { it.second }.map { it.first },
-            dataIcons = dataIcons.toList()
+            title = title,
+            name = name,
+            shortName = shortName,
+            startUrl = manifestStartUrl,
+            scope = manifestScope,
+            iconCandidates = candidates
         )
     }
 }
