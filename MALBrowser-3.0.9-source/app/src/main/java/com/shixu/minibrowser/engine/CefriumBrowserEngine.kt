@@ -9,11 +9,23 @@ import com.cefrium.CefriumChromeClient
 import com.cefrium.CefriumNavigationClient
 
 /** Surface-mode Cefrium adapter. Preview instances use an isolated incognito profile. */
-class CefriumBrowserEngine(
-    activity: Activity,
-    incognito: Boolean = true
+class CefriumBrowserEngine private constructor(
+    private val browser: CefriumBrowser
 ) : BrowserEngine {
-    private val browser = CefriumBrowser.createWithSurface(activity, incognito)
+    constructor(activity: Activity, incognito: Boolean = true) : this(
+        CefriumBrowser.createWithSurface(activity, incognito)
+    )
+
+    constructor(activity: Activity, profile: com.cefrium.CefriumProfile) : this(
+        CefriumBrowser.createWithSurface(activity, profile)
+    )
+
+    companion object {
+        /** The persistent profile used by the full MAL browser, not by the isolated preview. */
+        fun persistent(activity: Activity): CefriumBrowserEngine =
+            CefriumBrowserEngine(activity, CefriumRuntime.persistentProfile())
+    }
+
     private var listener: BrowserEngine.Listener? = null
 
     override val view: View get() = browser.getSurfaceContainer()
