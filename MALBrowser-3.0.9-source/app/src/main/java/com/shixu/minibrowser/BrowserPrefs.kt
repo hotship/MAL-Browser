@@ -11,6 +11,7 @@ object BrowserPrefs {
     private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
     private const val KEY_SHOW_STATUS_BAR_IN_SHORTCUT = "show_status_bar_in_shortcut"
     private const val KEY_HOME_COLUMNS = "home_columns"
+    private const val KEY_CHROMIUM_ENGINE = "chromium_engine_enabled"
 
     private const val KEY_GH_OWNER = "backup_github_owner"
     private const val KEY_GH_REPO = "backup_github_repo"
@@ -42,6 +43,11 @@ object BrowserPrefs {
 
     fun desktopMode(context: Context): Boolean = prefs(context).getBoolean(KEY_DESKTOP_MODE, false)
     fun setDesktopMode(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_DESKTOP_MODE, value).apply()
+
+    /** Opt-in only: new tabs use the embedded Chromium profile; existing WebView tabs remain untouched. */
+    fun chromiumEngineEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_CHROMIUM_ENGINE, false)
+    fun setChromiumEngineEnabled(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean(KEY_CHROMIUM_ENGINE, value).apply()
 
     fun notificationPermissionAsked(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
     fun setNotificationPermissionAsked(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, value).apply()
