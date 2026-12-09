@@ -18,20 +18,36 @@ internal object CefriumRuntime {
     @Volatile
     private var configuredDirectory: String? = null
 
+    @Volatile
+    private var initializationFailure: String? = null
+
+    /**
+     * Chromium is optional during the staged migration. A failed native initialization must
+     * never prevent MAL's existing System WebView from starting.
+     */
     @Synchronized
     fun configure(context: Context) {
-        val directory = File(context.applicationContext.dataDir, DATA_DIRECTORY)
-        check(directory.exists() || directory.mkdirs()) {
-            "无法创建 MAL Chromium 数据目录"
+        runCatching {
+            val directory = File(context.applicationContext.dataDir, DATA_DIRECTORY)
+            check(directory.exists() || directory.mkdirs()) {
+                "无法创建 MAL Chromium 数据目录"
+            }
+            val path = directory.canonicalPath
+            val previous = configuredDirectory
+            check(previous == null || previous == path) {
+                "Cefrium 数据目录已在本次进程中初始化，不能更改"
+            }
+            Cefrium.setDataDirectory(directory)
+            configuredDirectory = path
+            initializationFailure = null
+        }.onFailure { error ->
+            initializationFailure = error.message ?: error.javaClass.simpleName
         }
-        val path = directory.canonicalPath
-        val previous = configuredDirectory
-        check(previous == null || previous == path) {
-            "Cefrium 数据目录已在本次进程中初始化，不能更改"
-        }
-        Cefrium.setDataDirectory(directory)
-        configuredDirectory = path
     }
+
+    fun isAvailable(): Boolean = configuredDirectory != null
+
+    fun failureReason(): String? = initializationFailure
 
     fun persistentProfile(): CefriumProfile {
         check(configuredDirectory != null) {

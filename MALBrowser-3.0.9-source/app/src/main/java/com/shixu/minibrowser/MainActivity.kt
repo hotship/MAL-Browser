@@ -346,23 +346,31 @@ open class MainActivity : AppCompatActivity() {
         probes.forEach { it.stopLoading(); it.destroy() }
         probes.clear()
         bridges.values.forEach { it.close() }
-        tabs.filter { it !== activeWeb }.forEach { binding.tabHost.removeView(it); it.destroy() }
+        cefriumBridges.values.forEach { it.close() }
+        bridges.clear()
+        cefriumBridges.clear()
         pendingCookieWrite?.cancel(false)
         sessionWriter.shutdown()
         importWorker.shutdown()
         iconDecodeExecutor.shutdownNow()
         iconCache.evictAll()
-        if (!mainRendererGone) {
+        // Tear down both engine types through the tab abstraction. Do not dereference
+        // tab.webView for a Chromium tab: that would throw and skip native close().
+        tabs.toList().forEach { tab ->
             runCatching {
-                activeWeb.webView.apply {
-                    stopLoading()
-                    removeJavascriptInterface(NativeWebBridge.INTERFACE_NAME)
-                    webChromeClient = null
-                    webViewClient = WebViewClient()
+                if (!tab.isChromium) {
+                    tab.webView.apply {
+                        stopLoading()
+                        removeJavascriptInterface(NativeWebBridge.INTERFACE_NAME)
+                        webChromeClient = null
+                        webViewClient = WebViewClient()
+                    }
                 }
-                activeWeb.destroy()
+                (tab.parent as? ViewGroup)?.removeView(tab)
+                tab.destroy()
             }
         }
+        tabs.clear()
         database.close()
         super.onDestroy()
     }
@@ -535,15 +543,34 @@ open class MainActivity : AppCompatActivity() {
     @Suppress("SetJavaScriptEnabled")
     private fun createBrowserTab(forceLegacy: Boolean = false): BrowserTab {
         val useChromium = !forceLegacy && !chromiumUnavailableForSession && BrowserPrefs.chromiumEngineEnabled(this)
-        val tab = if (useChromium) {
-            BrowserTab.chromium(this)
+        var tab = if (useChromium) {
+            runCatching { BrowserTab.chromium(this) }.getOrElse {
+                chromiumUnavailableForSession = true
+                Toast.makeText(this, "内置 Chromium 初始化失败，已临时切回系统 WebView。", Toast.LENGTH_LONG).show()
+                BrowserTab(this, WebView(this))
+            }
         } else {
             BrowserTab(this, WebView(this))
         }
         tabs.add(tab)
         binding.tabHost.addView(tab)
         tab.setPageVisible(false)
-        configureBrowserTab(tab)
+        try {
+            configureBrowserTab(tab)
+        } catch (error: Exception) {
+            if (!tab.isChromium) throw error
+            cefriumBridges.remove(tab)?.close()
+            tabs.remove(tab)
+            binding.tabHost.removeView(tab)
+            tab.destroy()
+            chromiumUnavailableForSession = true
+            Toast.makeText(this, "内置 Chromium 初始化失败，已临时切回系统 WebView。", Toast.LENGTH_LONG).show()
+            tab = BrowserTab(this, WebView(this))
+            tabs.add(tab)
+            binding.tabHost.addView(tab)
+            tab.setPageVisible(false)
+            configureBrowserTab(tab)
+        }
         return tab
     }
 
@@ -639,10 +666,16 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
                 val iconUrl = urls.firstOrNull() ?: return
-                browser.downloadImage(iconUrl, 128) { bitmap ->
+                browser.downloadImage(iconUrl, 128) { _, bitmap ->
                     if (!isDestroyed && tab === activeWeb && bitmap != null) {
                         tab.setFavicon(bitmap)
                         lastFavicon = bitmap
+                        val pageUrl = browser.url ?: tabUrls[tab]
+                        val saved = pageUrl?.let(database::getWebsiteByUrl)
+                        if (saved != null && saved.iconPath == null) {
+                            val path = saveWebsiteIcon("site_" + saved.id, bitmap)
+                            if (path != null) database.upsertWebsite(saved.copy(iconPath = path))
+                        }
                     }
                 }
             }
@@ -1908,7 +1941,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun applyUserAgentSetting() {
-        activeWeb.settings.userAgentString = buildUserAgent()
+        activeWeb.setUserAgentOverride(buildUserAgent())
     }
 
     private fun buildUserAgent(): String = WebViewCompatibility.buildBrowserLikeUserAgent(this)
@@ -1976,6 +2009,7 @@ open class MainActivity : AppCompatActivity() {
         tabs.remove(page)
         if (activeWeb === page) selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])
         bridges.remove(page)?.close()
+        cefriumBridges.remove(page)?.close()
         deferredLoads.remove(page)
         tabUrls.remove(page)
         binding.tabHost.removeView(page)
