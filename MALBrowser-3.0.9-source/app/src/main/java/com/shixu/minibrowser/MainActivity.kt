@@ -777,23 +777,32 @@ open class MainActivity : AppCompatActivity() {
                     return
                 }
                 runCatching {
-                    browser.profile.cookieManager.getCookie(url) { cookie ->
-                        if (browser.isClosed()) {
-                            runCatching { callback.cancel() }
-                            return@getCookie
-                        }
-                        val suggestedName = item.suggestedName.orEmpty()
-                            .substringAfterLast('/')
-                            .substringAfterLast('\\')
-                            .replace(Regex("[\\r\\n\\\"]"), "")
-                            .take(120)
-                        val disposition = suggestedName.takeIf { it.isNotBlank() }
-                            ?.let { "attachment; filename=\"$it\"" }
-                        if (enqueueDownload(url, buildUserAgent(), disposition, item.mimeType, cookie, useWebViewCookies = false)) {
-                            delegatedToDownloadManager.add(item.id)
-                            callback.cancel()
-                        } else {
-                            callback.allow(null)
+                    browser.evaluateJavaScript("navigator.userAgent") { rawUserAgent ->
+                        val userAgent = runCatching {
+                            org.json.JSONTokener(rawUserAgent).nextValue() as? String
+                        }.getOrNull() ?: buildUserAgent().takeIf { BrowserPrefs.desktopMode(this@MainActivity) }
+                        runCatching {
+                            browser.profile.cookieManager.getCookie(url) { cookie ->
+                                if (browser.isClosed()) {
+                                    runCatching { callback.cancel() }
+                                    return@getCookie
+                                }
+                                val suggestedName = item.suggestedName.orEmpty()
+                                    .substringAfterLast('/')
+                                    .substringAfterLast('\\')
+                                    .replace(Regex("[\\r\\n\\\"]"), "")
+                                    .take(120)
+                                val disposition = suggestedName.takeIf { it.isNotBlank() }
+                                    ?.let { "attachment; filename=\"$it\"" }
+                                if (enqueueDownload(url, userAgent, disposition, item.mimeType, cookie, useWebViewCookies = false)) {
+                                    delegatedToDownloadManager.add(item.id)
+                                    callback.cancel()
+                                } else {
+                                    callback.allow(null)
+                                }
+                            }
+                        }.onFailure {
+                            runCatching { callback.allow(null) }
                         }
                     }
                 }.onFailure {
