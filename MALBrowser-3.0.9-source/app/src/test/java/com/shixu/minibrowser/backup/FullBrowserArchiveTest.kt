@@ -49,6 +49,22 @@ class FullBrowserArchiveTest {
     }
 
     @Test
+    fun cefriumPersistentProfileIsBackedUpButTransientCachesAreExcluded() {
+        write("cefrium/profile-mal/Default/Cookies", "cefrium-cookie-db")
+        write("cefrium/profile-mal/Default/Local Storage/leveldb/000001.log", "cefrium-local-storage")
+        write("cefrium/profile-mal/Default/Cache/transient", "do-not-back-up")
+
+        val bytes = export()
+        File(data, "cefrium").deleteRecursively()
+
+        archive().restore(ByteArrayInputStream(bytes), password)
+
+        assertEquals("cefrium-cookie-db", read("cefrium/profile-mal/Default/Cookies"))
+        assertEquals("cefrium-local-storage", read("cefrium/profile-mal/Default/Local Storage/leveldb/000001.log"))
+        assertFalse(File(data, "cefrium/profile-mal/Default/Cache/transient").exists())
+    }
+
+    @Test
     fun wrongPasswordAndTamperingNeverReplaceLiveData() {
         write("databases/browser.db", "known-good-live-data")
         val bytes = export()

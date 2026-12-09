@@ -173,7 +173,8 @@ internal class FullBrowserArchive(private val data: File, private val privateDir
     }
 
     private fun included(path: String): Boolean {
-        if (!path.startsWith("app_webview/")) return true
+        val engineData = path.startsWith("app_webview/") || path.startsWith("cefrium/")
+        if (!engineData) return true
         return path.split('/').none { it in temporaryWebViewPaths }
     }
 
@@ -232,7 +233,9 @@ internal class FullBrowserArchive(private val data: File, private val privateDir
             "files/local_sites" to true,
             "files/website_icons" to true,
             "files/shortcut_icons" to true,
-            "app_webview" to true
+            "app_webview" to true,
+            // Cefrium's persistent profile must be included in encrypted full backups.
+            "cefrium" to true
         )
         private val temporaryWebViewPaths = setOf(
             "webview_data.lock", "SingletonLock", "SingletonCookie", "SingletonSocket", "LOCK",

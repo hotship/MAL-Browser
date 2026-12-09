@@ -10,6 +10,7 @@ import android.os.Looper
 import android.os.Process
 import android.webkit.CookieManager
 import android.webkit.WebView
+import com.shixu.minibrowser.engine.CefriumRuntime
 import com.shixu.minibrowser.backup.BrowserDataLease
 import com.shixu.minibrowser.backup.FullBrowserArchive
 import com.shixu.minibrowser.service.KeepAliveService
@@ -28,6 +29,8 @@ class MinimalBrowserApp : Application() {
             WebView.disableWebView()
             return
         }
+        // Must be configured before the first CefriumBrowser is created.
+        CefriumRuntime.configure(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, state: Bundle?) { activities.add(activity) }
             override fun onActivityDestroyed(activity: Activity) {
