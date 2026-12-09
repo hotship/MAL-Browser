@@ -91,4 +91,6 @@ dependencies {
     implementation("com.cefrium:cefrium-native-libre-arm64-v8a:0.23.0")
 
     testImplementation("junit:junit:4.13.2")
+    // Use a real JSON implementation in local JVM tests; android.jar's org.json methods are stubs.
+    testImplementation("org.json:json:20240303")
 }
