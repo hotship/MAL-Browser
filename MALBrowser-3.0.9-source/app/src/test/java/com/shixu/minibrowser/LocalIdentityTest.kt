@@ -119,10 +119,8 @@ class LocalIdentityTest {
         """.trimIndent())
         val icon = write("pwa/icons/app-192.png", "png-placeholder")
 
+        assertEquals("完整应用名称", org.json.JSONObject(manifest.readText()).optString("name"))
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
-        System.err.println("DEBUG LocalIdentity manifest name=" + info.name +
-            " shortName=" + info.shortName + " startUrl=" + info.startUrl +
-            " icons=" + info.iconCandidates)
 
         assertEquals("本地 PWA", info.title)
         assertEquals("完整应用名称", info.name)

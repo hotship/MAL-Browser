@@ -244,6 +244,18 @@ internal object LocalIdentity {
             }
         }
 
+        if (manifestFile == null) {
+            // Some exported HTML files contain unusual whitespace/attribute ordering.
+            // Re-scan link elements independently before concluding that no manifest exists.
+            val manifestHref = Regex("""(?is)<link\b[^>]*>""").findAll(head)
+                .mapNotNull { match ->
+                    val values = attrs(match.value)
+                    val rel = values["rel"].orEmpty().lowercase().split(Regex("\\s+"))
+                    values["href"]?.takeIf { "manifest" in rel && it.isNotBlank() }
+                }.firstOrNull()
+            manifestFile = manifestHref?.let { resolveFile(root, htmlBaseDirectory, it, allowedHosts) }
+        }
+
         var manifestName = ""
         var manifestShortName = ""
         var manifestStartUrl: String? = null
