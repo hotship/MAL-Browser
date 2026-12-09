@@ -97,8 +97,6 @@ class LocalIdentityTest {
         file.writeText(value)
         return file
     }
-}
-
 
     @Test
     fun manifestIconsResolveRelativeToManifestDirectoryNotHtmlEntry() {
@@ -150,3 +148,4 @@ class LocalIdentityTest {
         assertTrue(info.iconCandidates.any { it.file == inline.canonicalFile })
         assertTrue(info.iconCandidates.any { it.dataUri == dataUri })
     }
+}
