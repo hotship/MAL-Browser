@@ -72,6 +72,7 @@ class SiteMigrationActivity : AppCompatActivity() {
     private var currentCaptureUrl: String? = null
     private var captureTimeout: Runnable? = null
     private var captureStates = JSONArray()
+    private var capturedStateBytes = 0L
     private var captureSkipped = 0
     private var busy = false
 
@@ -121,7 +122,8 @@ class SiteMigrationActivity : AppCompatActivity() {
                     val requested = currentCaptureUrl ?: return
                     val token = captureToken
                     if (SiteMigrationArchive.originOf(url) != SiteMigrationArchive.originOf(requested)) {
-                        finishCurrentCapture(null, token)
+                        // WebView may deliver a late finish callback from the previous site.
+                        // Ignore mismatched origins; the active capture's timeout handles redirects.
                         return
                     }
                     handler.postDelayed({
@@ -135,8 +137,14 @@ class SiteMigrationActivity : AppCompatActivity() {
                             if (payload != null && payload.optString("origin") == SiteMigrationArchive.originOf(requested)) {
                                 payload.put("requestedUrl", requested)
                                 payload.put("capturedAt", System.currentTimeMillis())
-                                captureStates.put(payload)
-                                finishCurrentCapture(payload, token)
+                                val stateBytes = payload.toString().toByteArray(Charsets.UTF_8).size.toLong()
+                                if (capturedStateBytes + stateBytes > MAX_CAPTURED_STATE_BYTES) {
+                                    finishCurrentCapture(null, token)
+                                } else {
+                                    captureStates.put(payload)
+                                    capturedStateBytes += stateBytes
+                                    finishCurrentCapture(payload, token)
+                                }
                             } else {
                                 finishCurrentCapture(null, token)
                             }
@@ -149,7 +157,15 @@ class SiteMigrationActivity : AppCompatActivity() {
                     request: WebResourceRequest,
                     error: android.webkit.WebResourceError
                 ) {
-                    if (request.isForMainFrame) finishCurrentCapture(null, captureToken)
+                    val requested = currentCaptureUrl
+                    if (
+                        request.isForMainFrame &&
+                        requested != null &&
+                        SiteMigrationArchive.originOf(request.url.toString()) ==
+                            SiteMigrationArchive.originOf(requested)
+                    ) {
+                        finishCurrentCapture(null, captureToken)
+                    }
                     super.onReceivedError(view, request, error)
                 }
             }
@@ -269,10 +285,10 @@ class SiteMigrationActivity : AppCompatActivity() {
         val candidates = linkedMapOf<String, Candidate>()
         val database = BrowserDatabase(this)
         try {
-            database.getWebsites().forEach { site ->
+            database.getWebsites().filter { isHttpUrl(it.url) }.forEach { site ->
                 candidates[site.url] = candidate(site.url, site.title, site.category, site.lastOpenedAt)
             }
-            database.getAllShortcuts().forEach { shortcut ->
+            database.getAllShortcuts().filter { isHttpUrl(it.url) }.forEach { shortcut ->
                 if (shortcut.url !in candidates) {
                     candidates[shortcut.url] = candidate(shortcut.url, shortcut.title, "桌面快捷方式", 0L)
                 }
@@ -418,9 +434,10 @@ class SiteMigrationActivity : AppCompatActivity() {
         capturePassword = password
         captureOutputUri = uri
         directMigration = direct
-        captureUrls = exportingUrls.distinctBy(SiteMigrationArchive::originOf)
+        captureUrls = exportingUrls.filter(::isHttpUrl).distinctBy(SiteMigrationArchive::originOf)
         captureIndex = 0
         captureStates = JSONArray()
+        capturedStateBytes = 0L
         captureSkipped = 0
         busy = true
         updateButtons()
@@ -698,6 +715,9 @@ class SiteMigrationActivity : AppCompatActivity() {
     }
 
     companion object {
+        // Keep states.json below its 16 MiB ZIP-entry limit with room for JSON overhead.
+        private const val MAX_CAPTURED_STATE_BYTES = 12L * 1024L * 1024L
+
         private val CAPTURE_SCRIPT = """
             (function(){
               var values = {};

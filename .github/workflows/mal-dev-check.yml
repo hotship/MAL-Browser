@@ -11,7 +11,8 @@ permissions:
 # Only the newest branch revision needs a full Android build.
 concurrency:
   group: mal-3.0.12-development-${{ github.ref }}
-  cancel-in-progress: true
+  # Do not cancel a build after its APK has already been compiled and signed.
+  cancel-in-progress: false
 
 jobs:
   verify-and-build:

@@ -233,6 +233,8 @@ internal class FullBrowserArchive(private val data: File, private val privateDir
             "files/local_sites" to true,
             "files/website_icons" to true,
             "files/shortcut_icons" to true,
+            // Pending old-WebView cookies/localStorage must survive full-device backups too.
+            "files/cefrium_migration_pending" to true,
             "app_webview" to true,
             // Cefrium's persistent profile must be included in encrypted full backups.
             "cefrium" to true

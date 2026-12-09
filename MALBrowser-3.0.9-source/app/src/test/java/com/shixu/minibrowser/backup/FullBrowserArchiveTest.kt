@@ -65,6 +65,23 @@ class FullBrowserArchiveTest {
     }
 
     @Test
+    fun pendingChromiumMigrationStateSurvivesFullBackupAndRestore() {
+        write(
+            "files/cefrium_migration_pending/origin-state.json",
+            """{"origin":"https://example.com","cookies":"session=preserved","localStorage":{"token":"preserved"}}"""
+        )
+
+        val bytes = export()
+        write("files/cefrium_migration_pending/origin-state.json", "mutated")
+        archive().restore(ByteArrayInputStream(bytes), password)
+
+        assertEquals(
+            """{"origin":"https://example.com","cookies":"session=preserved","localStorage":{"token":"preserved"}}""",
+            read("files/cefrium_migration_pending/origin-state.json")
+        )
+    }
+
+    @Test
     fun wrongPasswordAndTamperingNeverReplaceLiveData() {
         write("databases/browser.db", "known-good-live-data")
         val bytes = export()
