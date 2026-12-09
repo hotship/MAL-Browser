@@ -1,8 +1,8 @@
 package com.shixu.minibrowser
 
+import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
-import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -10,48 +10,165 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.ValueCallback
+import com.cefrium.CefriumBrowser
+import com.shixu.minibrowser.engine.CefriumRuntime
 
 /**
- * Stable MAL tab container. The UI owns this view while the rendering backend is migrated.
- * The legacy WebView implementation is retained here as a compatibility baseline.
+ * Stable MAL tab container. The UI owns this view while the rendering backend can be
+ * replaced independently. Both backends stay available so the old WebView profile can
+ * remain intact as a rollback path while Chromium migration is verified.
  */
-internal class BrowserTab(
+internal class BrowserTab private constructor(
     context: Context,
-    val webView: WebView
+    private val legacy: WebView?,
+    val chromiumBrowser: CefriumBrowser?
 ) : android.widget.FrameLayout(context) {
 
+    constructor(context: Context, webView: WebView) : this(context, webView, null)
+    constructor(activity: Activity, browser: CefriumBrowser) : this(activity, null, browser)
+
+    companion object {
+        fun chromium(activity: Activity): BrowserTab =
+            BrowserTab(
+                activity,
+                null,
+                CefriumBrowser.createWithSurface(activity, CefriumRuntime.persistentProfile())
+            )
+    }
+
+    val isChromium: Boolean get() = chromiumBrowser != null
+    val webView: WebView
+        get() = checkNotNull(legacy) { "This tab uses the Chromium engine, not Android WebView." }
+
+    private var chromiumFavicon: Bitmap? = null
+    private var pageScrollListener: (() -> Unit)? = null
+
     init {
-        addView(webView, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val content = legacy ?: chromiumBrowser!!.getSurfaceContainer()
+        addView(content, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
         isFocusable = true
         isFocusableInTouchMode = true
     }
 
-    val url: String? get() = webView.url
-    val title: String? get() = webView.title
-    val favicon: Bitmap? get() = webView.favicon
-    val progress: Int get() = webView.progress
-    val settings: WebSettings get() = webView.settings
+    val url: String?
+        get() = legacy?.url ?: chromiumBrowser?.let { if (it.isClosed()) null else it.getUrl() }
+    val title: String?
+        get() = legacy?.title ?: chromiumBrowser?.let { if (it.isClosed()) null else it.getTitle() }
+    val favicon: Bitmap?
+        get() = legacy?.favicon ?: chromiumFavicon
+    val progress: Int
+        get() = legacy?.progress ?: chromiumBrowser?.let { if (it.isClosed()) 0 else it.getProgress() } ?: 0
+    val settings: WebSettings
+        get() = webView.settings
 
-    fun loadUrl(url: String) = webView.loadUrl(url)
-    fun goBack() = webView.goBack()
-    fun goForward() = webView.goForward()
-    fun reload() = webView.reload()
-    fun stopLoading() = webView.stopLoading()
-    fun canGoBack() = webView.canGoBack()
-    fun canGoForward() = webView.canGoForward()
-    fun evaluateJavascript(script: String, callback: ValueCallback<String>?) =
-        webView.evaluateJavascript(script, callback)
-    fun onPause() = webView.onPause()
-    fun onResume() = webView.onResume()
-    fun destroy() {
-        webView.stopLoading()
-        webView.webChromeClient = null
-        webView.webViewClient = WebViewClient()
-        webView.destroy()
+    fun setFavicon(bitmap: Bitmap?) {
+        chromiumFavicon = bitmap
     }
+
+    fun loadUrl(url: String) {
+        legacy?.loadUrl(url) ?: chromiumBrowser?.takeUnless { it.isClosed() }?.loadUrl(url)
+    }
+    fun goBack() {
+        if (canGoBack()) legacy?.goBack() ?: chromiumBrowser?.goBack()
+    }
+    fun goForward() {
+        if (canGoForward()) legacy?.goForward() ?: chromiumBrowser?.goForward()
+    }
+    fun reload() {
+        legacy?.reload() ?: chromiumBrowser?.takeUnless { it.isClosed() }?.reload()
+    }
+    fun stopLoading() {
+        legacy?.stopLoading() ?: chromiumBrowser?.takeUnless { it.isClosed() }?.stopLoading()
+    }
+    fun canGoBack(): Boolean =
+        legacy?.canGoBack() ?: chromiumBrowser?.let { !it.isClosed() && it.canGoBack() } ?: false
+    fun canGoForward(): Boolean =
+        legacy?.canGoForward() ?: chromiumBrowser?.let { !it.isClosed() && it.canGoForward() } ?: false
+
+    fun evaluateJavascript(script: String, callback: ValueCallback<String>?) {
+        if (legacy != null) legacy.evaluateJavascript(script, callback)
+        else chromiumBrowser?.takeUnless { it.isClosed() }?.evaluateJavaScript(script, callback)
+    }
+
+    fun onPause() {
+        if (legacy != null) legacy.onPause()
+        else chromiumBrowser?.takeUnless { it.isClosed() }?.onPause()
+    }
+
+    fun onResume() {
+        if (legacy != null) legacy.onResume()
+        else chromiumBrowser?.takeUnless { it.isClosed() }?.onResume()
+    }
+
+    fun setUserAgentOverride(userAgent: String) {
+        if (legacy != null) legacy.settings.userAgentString = userAgent
+        else chromiumBrowser?.takeUnless { it.isClosed() }?.setUserAgentOverride(userAgent)
+    }
+
+    fun setPageVisible(visible: Boolean) {
+        chromiumBrowser?.takeUnless { it.isClosed() }?.setPageVisible(visible)
+        this.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
+    }
+
+    fun setBackgroundColor(color: Int) {
+        if (legacy != null) legacy.setBackgroundColor(color)
+        else chromiumBrowser?.takeUnless { it.isClosed() }?.setBackgroundColor(color)
+    }
+
+    fun captureBitmap(callback: (Bitmap?) -> Unit) {
+        if (legacy != null) {
+            if (legacy.width <= 0 || legacy.height <= 0) {
+                callback(null)
+                return
+            }
+            val bitmap = runCatching {
+                Bitmap.createBitmap(legacy.width, legacy.height, Bitmap.Config.ARGB_8888).also {
+                    legacy.draw(android.graphics.Canvas(it))
+                }
+            }.getOrNull()
+            callback(bitmap)
+        } else {
+            chromiumBrowser?.takeUnless { it.isClosed() }?.captureBitmap(callback)
+                ?: callback(null)
+        }
+    }
+
     fun setOnPageScrollChangeListener(listener: () -> Unit) {
-        webView.setOnScrollChangeListener { _, _, _, _, _ -> listener() }
+        pageScrollListener = listener
+        legacy?.setOnScrollChangeListener { _, _, _, _, _ -> listener() }
     }
-    fun requestPageFocus() = webView.requestFocus()
-    fun createPageInputConnection(outAttrs: EditorInfo): InputConnection? = webView.onCreateInputConnection(outAttrs)
+
+    /** Called by the Cefrium query bridge when the document scrolls. */
+    fun dispatchPageScrollChanged() {
+        pageScrollListener?.invoke()
+    }
+
+    fun requestPageFocus() {
+        if (legacy != null) legacy.requestFocus() else chromiumBrowser?.setFocus(true)
+    }
+
+    fun createPageInputConnection(outAttrs: EditorInfo): InputConnection? =
+        legacy?.onCreateInputConnection(outAttrs)
+            ?: chromiumBrowser?.getSurfaceContainer()?.onCreateInputConnection(outAttrs)
+
+    fun removeJavascriptInterface(name: String) {
+        legacy?.removeJavascriptInterface(name)
+    }
+
+    fun destroy() {
+        if (legacy != null) {
+            legacy.stopLoading()
+            legacy.webChromeClient = null
+            legacy.webViewClient = WebViewClient()
+            legacy.destroy()
+        } else {
+            val browser = chromiumBrowser ?: return
+            if (!browser.isClosed()) {
+                (browser.getSurfaceContainer().parent as? ViewGroup)?.removeView(browser.getSurfaceContainer())
+                browser.close()
+            }
+        }
+        chromiumFavicon = null
+        pageScrollListener = null
+    }
 }
