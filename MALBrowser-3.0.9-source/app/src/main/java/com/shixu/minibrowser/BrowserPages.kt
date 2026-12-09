@@ -18,7 +18,7 @@ internal class BrowserPages(private val host: FrameLayout) {
     private val ui = MalUi(context)
     private var surface: LinearLayout? = null
     private var goBack: (() -> Unit)? = null
-    private val thumbnails = android.util.LruCache<WebView, Bitmap>(6)
+    private val thumbnails = android.util.LruCache<BrowserTab, Bitmap>(6)
     var screen: String? = null
         private set
 
@@ -30,21 +30,22 @@ internal class BrowserPages(private val host: FrameLayout) {
         bundle.putBoolean("mal_add_from_tabs", addFromTabs)
     }
     fun restoreInput(text: String?) { input?.setText(text.orEmpty()) }
-    fun capture(page: WebView) {
-        if (page.width <= 0 || page.height <= 0 || page.url == null) return
-        val scale = minOf(1f, 320f / page.width)
-        val width = (page.width * scale).toInt().coerceAtLeast(1)
-        val height = (page.height * scale).toInt().coerceIn(1, 400)
+    fun capture(page: BrowserTab) {
+        val webView = page.webView
+        if (webView.width <= 0 || webView.height <= 0 || page.url == null) return
+        val scale = minOf(1f, 320f / webView.width)
+        val width = (webView.width * scale).toInt().coerceAtLeast(1)
+        val height = (webView.height * scale).toInt().coerceIn(1, 400)
         val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(image)
         canvas.drawColor(Color.WHITE)
         canvas.scale(scale, scale)
-        canvas.translate(-page.scrollX.toFloat(), -page.scrollY.toFloat())
-        runCatching { page.draw(canvas) }.onSuccess { thumbnails.put(page, image) }
+        canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
+        runCatching { webView.draw(canvas) }.onSuccess { thumbnails.put(page, image) }
     }
 
     fun trimPreviews() { thumbnails.evictAll() }
-    fun forget(page: WebView) { thumbnails.remove(page) }
+    fun forget(page: BrowserTab) { thumbnails.remove(page) }
     fun clear() {
         surface?.let {
             context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
@@ -112,8 +113,8 @@ internal class BrowserPages(private val host: FrameLayout) {
         ui.append(column, ui.action("已导入的网页").apply { setOnClickListener { localLibrary() } }, 10)
     }
 
-    fun tabs(pages: List<WebView>, active: () -> WebView, urlOf: (WebView) -> String,
-             select: (WebView) -> Unit, close: (WebView) -> Unit, add: () -> Unit) {
+    fun tabs(pages: List<BrowserTab>, active: () -> BrowserTab, urlOf: (BrowserTab) -> String,
+             select: (BrowserTab) -> Unit, close: (BrowserTab) -> Unit, add: () -> Unit) {
         val panel = page("tabs", "标签页") { clear() }
         val search = ui.field("搜索标签页").apply { textSize = 14f }
         input = search
