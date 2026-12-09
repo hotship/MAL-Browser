@@ -24,6 +24,15 @@ internal class CefriumNativeWebBridge(
         currentUrlProvider = { browserProvider()?.url.orEmpty() }
     )
 
+    fun refreshNotificationState(browser: CefriumBrowser) {
+        if (browser.isClosed()) return
+        val enabled = if (delegate.notificationsEnabled()) "true" else "false"
+        browser.evaluateJavaScript(
+            "try { window.MALNative && window.MALNative.__setNotificationsEnabled(" + enabled + ") } catch(e) {}",
+            null
+        )
+    }
+
     fun install(browser: CefriumBrowser) {
         browser.setQueryHandler(
             CefriumBrowser.QueryOriginPolicy.anyOrigin(),
@@ -134,8 +143,10 @@ internal class CefriumNativeWebBridge(
             });
           }
 
+          var malNotificationsEnabled = $notificationsEnabled;
           window.MALNative = {
-            notificationsEnabled: function(){ return $notificationsEnabled; },
+            notificationsEnabled: function(){ return malNotificationsEnabled; },
+            __setNotificationsEnabled: function(enabled){ malNotificationsEnabled = !!enabled; },
             showNotification: function(title, body, tag) {
               return nativeCall('showNotification', {title:String(title || '网页消息'), body:String(body || ''), tag:String(tag || '')});
             },

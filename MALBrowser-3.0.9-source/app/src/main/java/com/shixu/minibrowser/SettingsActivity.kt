@@ -161,7 +161,7 @@ class SettingsActivity : AppCompatActivity() {
             if (checked) {
                 MalDialog(this)
                     .setTitle("已启用实验性 Chromium")
-                    .setMessage("新打开的标签将使用 MAL 内置 Chromium。已有标签和旧 WebView 网站数据不会被替换或删除。普通下载、本地导入网页及部分设备权限仍在迁移验证中；遇到问题可关闭此开关，新标签会恢复使用系统 WebView。")
+                    .setMessage("新打开的标签将使用 MAL 内置 Chromium。已接入普通 HTTP 下载（使用 Chromium 当前站点 Cookie）、本地导入网页资源服务，以及相机、麦克风、位置和通知权限询问。Chromium 网站数据与旧 WebView 分开，首次使用可能需要重新登录；旧数据不会被替换或删除，遇到问题可关闭此开关回退。当前仍需真机验证。")
                     .setPositiveButton("知道了", null)
                     .show()
             } else {

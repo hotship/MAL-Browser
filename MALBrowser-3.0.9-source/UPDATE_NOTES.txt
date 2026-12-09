@@ -1,6 +1,12 @@
 MAL 3.0.11（开发分支，尚未发布）
 合并 3.0.10 完整浏览器备份与恢复能力；修复归档解密流在 ZIP 关闭后未完成末尾认证读取的问题，并显式持有/释放跨进程文件锁。
 新增 JVM 回归测试覆盖备份恢复、错误密码、篡改检测、恢复中断回滚和独占锁。
+将 Cefrium Chromium 接入 MAL 主浏览器的 BrowserTab 抽象；保留系统 WebView 作为回退内核，Chromium 初始化失败自动回退。
+接入 Chromium 本地导入网页 HTTPS 内容服务（含相对/根路径资源、目录 index、Range/HEAD 请求），并在创建第一个 Chromium surface 前注册已有本地站点。
+接入 Cefrium 普通 GET 下载，使用当前 Chromium profile Cookie 转交 Android DownloadManager；非 GET 下载保留 Chromium 原生处理。
+接入摄像头、麦克风、定位、通知的逐站点权限询问；拒绝不支持的权限，并防止标签切换、导航和并发请求导致权限误授。
+Chromium profile 与旧 WebView profile 分开保存，完整备份同时包含两套数据；不直接复制或清理旧 WebView 登录数据，避免损坏原有登录态。
+CI 使用原 MAL 3.0.9 APK 和原生产签名密钥验证覆盖升级：签名证书一致，applicationId 一致，versionCode 23 -> 25。
 本分支仅用于开发验证，不会创建正式 Release 或触发面向用户的更新。
 
 MAL 3.0.9

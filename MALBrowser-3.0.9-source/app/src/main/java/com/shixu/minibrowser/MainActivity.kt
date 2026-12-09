@@ -153,10 +153,12 @@ open class MainActivity : AppCompatActivity() {
     private var pendingWebPermissionRequest: PermissionRequest? = null
     private var pendingCefriumPermissionRequest: CefriumPermissionRequest? = null
     private var pendingCefriumPermissionTab: BrowserTab? = null
+    private var cefriumPermissionLauncherPending = false
 
     private val cefriumPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
+        cefriumPermissionLauncherPending = false
         val request = pendingCefriumPermissionRequest ?: return@registerForActivityResult
         val tab = pendingCefriumPermissionTab
         pendingCefriumPermissionRequest = null
@@ -313,6 +315,9 @@ open class MainActivity : AppCompatActivity() {
         super.onResume()
         if (!::binding.isInitialized) return
         if (!mainRendererGone) applyUserAgentSetting()
+        cefriumBridges.forEach { (tab, bridge) ->
+            tab.chromiumBrowser?.takeUnless { it.isClosed() }?.let(bridge::refreshNotificationState)
+        }
         if (!browserVisible) refreshHome()
         applySystemUiMode()
         BackupScheduler.rescheduleAll(this)
@@ -741,8 +746,10 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(browser: CefriumBrowser, request: CefriumPermissionRequest) {
-                if (tab === activeWeb && browserVisible) promptCefriumPermissions(tab, request)
-                else runCatching { request.deny() }
+                runOnUiThread {
+                    if (tab === activeWeb && browserVisible) promptCefriumPermissions(tab, request)
+                    else runCatching { request.deny() }
+                }
             }
 
             override fun onPermissionRequestCanceled(browser: CefriumBrowser, request: CefriumPermissionRequest) {
@@ -754,6 +761,7 @@ open class MainActivity : AppCompatActivity() {
         })
         browser.setDownloadClient(object : CefriumDownloadClient {
             private val notified = mutableSetOf<Int>()
+            private val delegatedToDownloadManager = mutableSetOf<Int>()
 
             override fun onBeforeDownload(
                 browser: CefriumBrowser,
@@ -771,7 +779,15 @@ open class MainActivity : AppCompatActivity() {
                             runCatching { callback.cancel() }
                             return@getCookie
                         }
-                        if (enqueueDownload(url, buildUserAgent(), null, item.mimeType, cookie, useWebViewCookies = false)) {
+                        val safeName = item.suggestedName
+                            ?.substringAfterLast('/')
+                            ?.substringAfterLast('\\\\')
+                            ?.filter { it.code >= 32 && it != '"' }
+                            ?.take(120)
+                        val disposition = safeName?.takeIf { it.isNotBlank() }
+                            ?.let { "attachment; filename=\\\"" + it + "\\\"" }
+                        if (enqueueDownload(url, buildUserAgent(), disposition, item.mimeType, cookie, useWebViewCookies = false)) {
+                            delegatedToDownloadManager.add(item.id)
                             callback.cancel()
                         } else {
                             callback.allow(null)
@@ -783,15 +799,15 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onDownloadUpdated(browser: CefriumBrowser, item: CefriumBrowser.DownloadItem) {
-                if (browser.isClosed() || !notified.add(item.id)) return
-                when {
-                    item.isComplete -> runOnUiThread {
+                if (browser.isClosed() || delegatedToDownloadManager.contains(item.id)) return
+                if (item.isComplete && notified.add(item.id)) {
+                    runOnUiThread {
                         Toast.makeText(this@MainActivity, "下载完成：" + item.suggestedName.orEmpty(), Toast.LENGTH_LONG).show()
                     }
-                    item.isInterrupted || item.isCanceled -> runOnUiThread {
+                } else if ((item.isInterrupted || item.isCanceled) && notified.add(item.id)) {
+                    runOnUiThread {
                         Toast.makeText(this@MainActivity, "下载未完成：" + item.suggestedName.orEmpty(), Toast.LENGTH_LONG).show()
                     }
-                    else -> notified.remove(item.id)
                 }
             }
         })
@@ -1957,6 +1973,10 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun promptCefriumPermissions(tab: BrowserTab, request: CefriumPermissionRequest) {
+        if (cefriumPermissionLauncherPending || pendingCefriumPermissionRequest != null) {
+            runCatching { request.deny() }
+            return
+        }
         val wanted = request.permissions
         val offered = setOf(
             CefriumPermission.CAMERA,
@@ -1970,7 +1990,6 @@ open class MainActivity : AppCompatActivity() {
             runCatching { request.deny() }
             return
         }
-        denyPendingCefriumPermission()
         pendingCefriumPermissionRequest = request
         pendingCefriumPermissionTab = tab
         val labels = buildList {
@@ -1984,11 +2003,20 @@ open class MainActivity : AppCompatActivity() {
         MalDialog(this)
             .setTitle("网页权限请求")
             .setMessage(host + " 请求使用" + labels.joinToString("、") + "。是否允许？")
-            .setNegativeButton("拒绝") { _, _ -> denyPendingCefriumPermission(tab) }
+            .setNegativeButton("拒绝") { _, _ ->
+                runCatching { request.deny() }
+                if (pendingCefriumPermissionRequest === request) {
+                    pendingCefriumPermissionRequest = null
+                    pendingCefriumPermissionTab = null
+                }
+            }
             .setPositiveButton("允许") { _, _ ->
                 if (pendingCefriumPermissionRequest !== request || tab !== activeWeb || !browserVisible) {
                     runCatching { request.deny() }
-                    denyPendingCefriumPermission(tab)
+                    if (pendingCefriumPermissionRequest === request) {
+                        pendingCefriumPermissionRequest = null
+                        pendingCefriumPermissionTab = null
+                    }
                     return@setPositiveButton
                 }
                 val androidPermissions = buildList {
@@ -2010,7 +2038,12 @@ open class MainActivity : AppCompatActivity() {
                     pendingCefriumPermissionTab = null
                     runCatching { request.grant() }
                 } else {
-                    cefriumPermissionLauncher.launch(missing.toTypedArray())
+                    cefriumPermissionLauncherPending = true
+                    runCatching { cefriumPermissionLauncher.launch(missing.toTypedArray()) }
+                        .onFailure {
+                            cefriumPermissionLauncherPending = false
+                            denyPendingCefriumPermission(tab)
+                        }
                 }
             }
             .show()

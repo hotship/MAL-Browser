@@ -10,6 +10,7 @@ import com.cefrium.CefriumContentResponse
 import com.cefrium.CefriumContentServer
 import com.cefrium.CefriumProfile
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
@@ -23,6 +24,20 @@ internal class LocalSites(private val root: File) {
     fun isLocalUrl(url: String): Boolean = runCatching {
         hostPattern.matches(Uri.parse(url).host.orEmpty())
     }.getOrDefault(false)
+
+    /** Register all previously imported origins before the first Chromium browser is created. */
+    fun registerAllCefrium(profile: CefriumProfile) {
+        root.listFiles()?.asSequence()
+            ?.filter { it.isDirectory }
+            ?.take(5000)
+            ?.forEach { folder ->
+                val id = folder.name
+                if (runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false)) {
+                    registerCefrium(profile, "https://" + id + "-mal.invalid/")
+                    registerCefrium(profile, "https://" + id + ".mal.invalid/")
+                }
+            }
+    }
 
     /**
      * Register an imported site as a real HTTPS origin in Cefrium's profile.
@@ -202,8 +217,9 @@ internal class LocalSites(private val root: File) {
         private val basePrefix = base.path + File.separator
 
         override fun serve(request: CefriumContentRequest): CefriumContentResponse {
-            val decoded = runCatching { Uri.decode(request.path.orEmpty()) }.getOrNull() ?: return notFound()
-            val raw = decoded.substringBefore('?').substringBefore('#').replace('\\', '/').trimStart('/')
+            val encodedPath = request.path.orEmpty().substringBefore('?').substringBefore('#')
+            val decoded = runCatching { Uri.decode(encodedPath) }.getOrNull() ?: return notFound()
+            val raw = decoded.replace('\\\\', '/').trimStart('/')
             val trimmed = raw.trimEnd('/')
             val relative = if (trimmed.isBlank()) "index.html" else trimmed
             val parts = relative.split('/')
@@ -223,7 +239,7 @@ internal class LocalSites(private val root: File) {
                 "json", "webmanifest" -> "application/json"
                 "wasm" -> "application/wasm"
                 "svg" -> "image/svg+xml"
-                "mp4" -> "video/mp4"
+                "mp4", "m4v" -> "video/mp4"
                 "webm" -> "video/webm"
                 "mp3" -> "audio/mpeg"
                 "ogg", "oga" -> "audio/ogg"
@@ -231,17 +247,65 @@ internal class LocalSites(private val root: File) {
                 "woff2" -> "font/woff2"
                 else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
             }
-            val response = CefriumContentResponse(mime, file.inputStream())
-                .setContentLength(file.length())
+            val size = file.length()
+            val rangeHeader = runCatching { request.getHeader("Range") }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: runCatching {
+                    request.headers?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
+                }.getOrNull()
+            val range = rangeHeader?.let(::parseRange)
+            val headOnly = request.method.equals("HEAD", ignoreCase = true)
+
+            if (range == null || headOnly) {
+                val stream = if (headOnly) ByteArrayInputStream(ByteArray(0)) else file.inputStream()
+                return contentResponse(mime, stream, size)
+            }
+
+            val start = range.first ?: (size - checkNotNull(range.second)).coerceAtLeast(0)
+            val end = (if (range.first == null) size - 1 else range.second ?: size - 1).coerceAtMost(size - 1)
+            if (start > end || (range.first == null && range.second == 0L)) {
+                return CefriumContentResponse(mime, ByteArrayInputStream(ByteArray(0)))
+                    .setStatus(416, "Range Not Satisfiable")
+                    .setContentLength(0)
+                    .setHeader("Accept-Ranges", "bytes")
+                    .setHeader("Content-Range", "bytes */" + size)
+            }
+
+            val length = end - start + 1
+            val input = file.inputStream()
+            return try {
+                input.channel.position(start)
+                contentResponse(mime, RangeInput(input, length), length)
+                    .setStatus(206, "Partial Content")
+                    .setHeader("Content-Range", "bytes " + start + "-" + end + "/" + size)
+            } catch (error: Exception) {
+                runCatching { input.close() }
+                notFound()
+            }
+        }
+
+        private fun contentResponse(mime: String, input: InputStream, length: Long): CefriumContentResponse {
+            val response = CefriumContentResponse(mime, input)
+                .setContentLength(length)
                 .setHeader("Cache-Control", "no-store")
+                .setHeader("Accept-Ranges", "bytes")
             if (mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json") || mime == "application/manifest+json") {
                 response.setCharset("utf-8")
             }
             return response
         }
 
+        private fun parseRange(header: String): Pair<Long?, Long?>? {
+            if (!header.startsWith("bytes=", ignoreCase = true) || header.length > 64) return null
+            val parts = header.substring(6).trim().split('-', limit = 2)
+            if (parts.size != 2 || parts.all { it.isEmpty() }) return null
+            if (parts.any { part -> part.any { it !in '0'..'9' } }) return null
+            val start = parts[0].toLongOrNull() ?: if (parts[0].isEmpty()) null else Long.MAX_VALUE
+            val end = parts[1].toLongOrNull() ?: if (parts[1].isEmpty()) null else Long.MAX_VALUE
+            return start to end
+        }
+
         private fun notFound(): CefriumContentResponse =
-            CefriumContentResponse("text/plain", java.io.ByteArrayInputStream(ByteArray(0)))
+            CefriumContentResponse("text/plain", ByteArrayInputStream(ByteArray(0)))
                 .setStatus(404, "Not Found")
                 .setCharset("utf-8")
     }

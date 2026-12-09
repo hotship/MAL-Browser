@@ -28,12 +28,11 @@ internal class BrowserTab private constructor(
     constructor(activity: Activity, browser: CefriumBrowser) : this(activity, null, browser)
 
     companion object {
-        fun chromium(activity: Activity): BrowserTab =
-            BrowserTab(
-                activity,
-                null,
-                CefriumBrowser.createWithSurface(activity, CefriumRuntime.persistentProfile())
-            )
+        fun chromium(activity: Activity): BrowserTab {
+            val profile = CefriumRuntime.persistentProfile()
+            LocalSites(activity).registerAllCefrium(profile)
+            return BrowserTab(activity, null, CefriumBrowser.createWithSurface(activity, profile))
+        }
     }
 
     val isChromium: Boolean get() = chromiumBrowser != null
