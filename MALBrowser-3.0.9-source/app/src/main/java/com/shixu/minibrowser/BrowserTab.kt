@@ -12,6 +12,7 @@ import android.webkit.WebViewClient
 import android.webkit.ValueCallback
 import com.cefrium.CefriumBrowser
 import com.shixu.minibrowser.engine.CefriumRuntime
+import com.shixu.minibrowser.web.WebViewCompatibility
 
 /**
  * Stable MAL tab container. The UI owns this view while the rendering backend can be
@@ -109,9 +110,14 @@ internal class BrowserTab private constructor(
         else chromiumBrowser?.takeUnless { it.isClosed() }?.onResume()
     }
 
-    fun setUserAgentOverride(userAgent: String) {
-        if (legacy != null) legacy.settings.userAgentString = userAgent
-        else chromiumBrowser?.takeUnless { it.isClosed() }?.setUserAgentOverride(userAgent)
+    fun setUserAgentOverride(userAgent: String?) {
+        if (legacy != null) {
+            legacy.settings.userAgentString = userAgent ?: WebViewCompatibility.buildBrowserLikeUserAgent(appContext)
+        } else {
+            // A null override restores Cefrium's own Chromium UA instead of advertising
+            // the Android System WebView version to websites.
+            chromiumBrowser?.takeUnless { it.isClosed() }?.setUserAgentOverride(userAgent)
+        }
     }
 
     fun setPageVisible(visible: Boolean) {
