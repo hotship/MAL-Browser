@@ -22,6 +22,7 @@ import com.shixu.minibrowser.data.BrowserDatabase
 import com.shixu.minibrowser.web.NativeWebBridge
 import com.shixu.minibrowser.web.UrlTools
 import com.shixu.minibrowser.web.WebViewCompatibility
+import com.shixu.minibrowser.browserDataAvailable
 
 class KeepAliveService : Service() {
     private var webView: WebView? = null
@@ -36,12 +37,13 @@ class KeepAliveService : Service() {
         super.onCreate()
         createChannel()
         startForegroundSafely()
+        if (!browserDataAvailable()) { stopSelf(); return }
         database = BrowserDatabase(this)
         acquireWakeLock()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (!BrowserPrefs.keepAlive(this)) {
+        if (database == null || !browserDataAvailable() || !BrowserPrefs.keepAlive(this)) {
             stopSelf()
             return START_NOT_STICKY
         }
