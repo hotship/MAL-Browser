@@ -605,7 +605,7 @@ open class MainActivity : AppCompatActivity() {
                     binding.urlInput.setText(url)
 
                     resolveVisiblePageIdentity(view, url)
-                    updatePageChromeColor(view)
+                    updatePageChromeColor(tab)
                     notifyKeepAliveUrl(url)
                 }
                 updateNavButtons()
