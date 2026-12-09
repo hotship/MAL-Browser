@@ -29,14 +29,19 @@ jobs:
           yes | sdkmanager --licenses >/dev/null || true
           sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
-      - name: Set up Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+      - name: Download official Gradle 9.6.1
+        shell: bash
+        run: |
+          curl -fL --retry 3 --retry-delay 3 \
+            -o "$RUNNER_TEMP/gradle-9.6.1-bin.zip" \
+            "https://services.gradle.org/distributions/gradle-9.6.1-bin.zip"
+          unzip -q "$RUNNER_TEMP/gradle-9.6.1-bin.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/gradle-9.6.1/bin/gradle" --version
 
       - name: Run archive regression tests and assemble debug APK
         working-directory: MALBrowser-3.0.9-source
         run: |
-          chmod +x ./gradlew
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
+          "$RUNNER_TEMP/gradle-9.6.1/bin/gradle" --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
 
       - name: Upload development APK and test reports
         uses: actions/upload-artifact@v4
