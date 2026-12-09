@@ -48,6 +48,74 @@ jobs:
         run: |
           "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --no-daemon :app:testDebugUnitTest :app:assembleDebug --stacktrace
 
+      - name: Download official MAL 3.0.9 APK for upgrade compatibility check
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --retry-delay 3 \
+            -o "$RUNNER_TEMP/MALBrowser-3.0.9.apk" \
+            "https://github.com/hotship/MAL-Browser/releases/download/v3.0.9-vc23/MALBrowser-3.0.9.apk"
+          echo "d80d96d07dd6ecd5624e8ac6dd41197b4f8e39e5753b7c96324c54aa83efc33e  $RUNNER_TEMP/MALBrowser-3.0.9.apk" | sha256sum --check
+
+      - name: Restore existing MAL production signing key (never print key material)
+        shell: bash
+        env:
+          MAL_KEYSTORE_BASE64: ${{ secrets.MAL_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          test -n "$MAL_KEYSTORE_BASE64" || { echo "Missing production signing secret MAL_KEYSTORE_BASE64"; exit 1; }
+          printf '%s' "$MAL_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mal-release.jks"
+          test -s "$RUNNER_TEMP/mal-release.jks"
+          chmod 600 "$RUNNER_TEMP/mal-release.jks"
+
+      - name: Run regression tests and build ARM64 debug plus signed upgrade candidate
+        working-directory: MALBrowser-3.0.9-source
+        env:
+          MAL_KEYSTORE_FILE: ${{ runner.temp }}/mal-release.jks
+          MAL_KEYSTORE_PASSWORD: ${{ secrets.MAL_KEYSTORE_PASSWORD }}
+          MAL_KEY_ALIAS: ${{ secrets.MAL_KEY_ALIAS }}
+          MAL_KEY_PASSWORD: ${{ secrets.MAL_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$MAL_KEYSTORE_PASSWORD" || { echo "Missing production signing secret MAL_KEYSTORE_PASSWORD"; exit 1; }
+          test -n "$MAL_KEY_ALIAS" || { echo "Missing production signing secret MAL_KEY_ALIAS"; exit 1; }
+          test -n "$MAL_KEY_PASSWORD" || { echo "Missing production signing secret MAL_KEY_PASSWORD"; exit 1; }
+          "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --no-daemon \
+            :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
+
+      - name: Verify exact 3.0.9 signing identity and Android upgrade metadata
+        working-directory: MALBrowser-3.0.9-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          OLD_APK="$RUNNER_TEMP/MALBrowser-3.0.9.apk"
+          NEW_APK="app/build/outputs/apk/release/app-release.apk"
+          test -s "$NEW_APK"
+
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n1)"
+          AAPT="$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n1)"
+          test -x "$APKSIGNER"
+          test -x "$AAPT"
+
+          "$APKSIGNER" verify --verbose "$OLD_APK"
+          "$APKSIGNER" verify --verbose "$NEW_APK"
+          OLD_CERT="$("$APKSIGNER" verify --print-certs "$OLD_APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          NEW_CERT="$("$APKSIGNER" verify --print-certs "$NEW_APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          test -n "$OLD_CERT" && test -n "$NEW_CERT"
+          if [ "$OLD_CERT" != "$NEW_CERT" ]; then
+            echo "BLOCKED: new APK is not signed by the exact 3.0.9 production certificate."
+            exit 1
+          fi
+
+          OLD_META="$("$AAPT" dump badging "$OLD_APK" | sed -n "s/^package: name='\\([^']*\\)' versionCode='\\([^']*\\)'.*/\\1 \\2/p" | head -n1)"
+          NEW_META="$("$AAPT" dump badging "$NEW_APK" | sed -n "s/^package: name='\\([^']*\\)' versionCode='\\([^']*\\)'.*/\\1 \\2/p" | head -n1)"
+          read -r OLD_ID OLD_CODE <<< "$OLD_META"
+          read -r NEW_ID NEW_CODE <<< "$NEW_META"
+          test "$OLD_ID" = "com.shixu.minibrowser"
+          test "$NEW_ID" = "$OLD_ID"
+          test "$NEW_CODE" -gt "$OLD_CODE"
+          echo "PASS: signer certificate matches 3.0.9; applicationId=$NEW_ID; versionCode $OLD_CODE -> $NEW_CODE."
+
       - name: Upload development APK and test reports
         uses: actions/upload-artifact@v4
         with:
