@@ -31,17 +31,18 @@ internal class BrowserPages(private val host: FrameLayout) {
     }
     fun restoreInput(text: String?) { input?.setText(text.orEmpty()) }
     fun capture(page: BrowserTab) {
-        val webView = page.webView
-        if (webView.width <= 0 || webView.height <= 0 || page.url == null) return
-        val scale = minOf(1f, 320f / webView.width)
-        val width = (webView.width * scale).toInt().coerceAtLeast(1)
-        val height = (webView.height * scale).toInt().coerceIn(1, 400)
-        val image = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(image)
-        canvas.drawColor(Color.WHITE)
-        canvas.scale(scale, scale)
-        canvas.translate(-webView.scrollX.toFloat(), -webView.scrollY.toFloat())
-        runCatching { webView.draw(canvas) }.onSuccess { thumbnails.put(page, image) }
+        if (page.width <= 0 || page.height <= 0 || page.url == null) return
+        page.captureBitmap { source ->
+            if (source == null || source.isRecycled) return@captureBitmap
+            val scale = minOf(1f, 320f / source.width)
+            val width = (source.width * scale).toInt().coerceAtLeast(1)
+            val height = (source.height * scale).toInt().coerceIn(1, 400)
+            val image = runCatching {
+                Bitmap.createScaledBitmap(source, width, height, true)
+            }.getOrNull()
+            if (image != null) thumbnails.put(page, image)
+            if (source !== image && !source.isRecycled) source.recycle()
+        }
     }
 
     fun trimPreviews() { thumbnails.evictAll() }
