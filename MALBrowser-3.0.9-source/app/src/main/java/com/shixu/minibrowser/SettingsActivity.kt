@@ -214,19 +214,7 @@ class SettingsActivity : AppCompatActivity() {
             startActivity(Intent(this, ChromiumPreviewActivity::class.java))
         }
         binding.chromiumMigrationButton.setOnClickListener {
-            MalDialog(this)
-                .setTitle("迁移旧网站到 C 引擎？")
-                .setMessage("将 MAL 已保存的网站、桌面快捷方式、最近访问地址和当前标签页标记为优先使用内置 Chromium。当前正在浏览的网页会立即尝试用 C 引擎重新打开；其他网站在下次打开时使用 C 引擎。原 WebView 数据不会删除，但 Chromium 与 WebView 的 Cookie、登录状态和网站存储相互独立，部分网站可能需要重新登录。若 C 引擎启动失败，会显示具体原因，并保留使用 Web 引擎打开的选择。")
-                .setNegativeButton("取消", null)
-                .setPositiveButton("开始迁移") { _, _ ->
-                    startActivity(
-                        Intent(this, MainActivity::class.java)
-                            .setAction(BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES)
-                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    )
-                    finish()
-                }
-                .show()
+            startActivity(Intent(this, SiteMigrationActivity::class.java))
         }
         binding.featureGuideButton.setOnClickListener {
             startActivity(Intent(this, InfoActivity::class.java).putExtra(InfoActivity.EXTRA_MODE, InfoActivity.MODE_FEATURES))

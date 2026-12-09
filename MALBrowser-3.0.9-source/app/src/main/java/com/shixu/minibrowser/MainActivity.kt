@@ -65,6 +65,7 @@ import com.shixu.minibrowser.service.KeepAliveService
 import com.shixu.minibrowser.shortcut.ShortcutManagerHelper
 import com.shixu.minibrowser.update.UpdateManager
 import com.shixu.minibrowser.engine.CefriumRuntime
+import com.shixu.minibrowser.backup.SiteMigrationArchive
 import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
@@ -101,6 +102,7 @@ open class MainActivity : AppCompatActivity() {
     private val deferredLoads = mutableSetOf<BrowserTab>()
     private var gridGeneration = 0
     private val tabUrls = mutableMapOf<BrowserTab, String>()
+    private val pendingLocalStorageOrigins = mutableSetOf<String>()
 
     private var fullscreen = false
     private val localSites by lazy { LocalSites(this) }
@@ -301,7 +303,7 @@ open class MainActivity : AppCompatActivity() {
         if (!::binding.isInitialized) return
         setIntent(intent)
         if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
-            migrateLegacySitesToChromium()
+            startActivity(Intent(this, SiteMigrationActivity::class.java))
             return
         }
         handleLaunchIntent(intent, initialLaunch = false)
@@ -638,6 +640,61 @@ open class MainActivity : AppCompatActivity() {
         return tab
     }
 
+    private fun applyPendingCookiesToChromium(tab: BrowserTab, url: String) {
+        val browser = tab.chromiumBrowser ?: return
+        val state = SiteMigrationArchive.pendingState(this, url) ?: return
+        if (state.optBoolean("cookiesApplied")) return
+
+        val cookies = state.optString("cookies")
+        if (cookies.isNotBlank()) {
+            cookies.split(';').forEach { part ->
+                val pair = part.trim()
+                val separator = pair.indexOf('=')
+                if (separator > 0) {
+                    val name = pair.substring(0, separator).trim()
+                    val value = pair.substring(separator + 1).trim()
+                    if (name.isNotBlank()) runCatching { browser.setCookie(url, name, value) }
+                }
+            }
+            runCatching { browser.flushCookies() }
+        }
+        SiteMigrationArchive.markCookiesApplied(this, url)
+    }
+
+    private fun restorePendingLocalStorage(tab: BrowserTab, url: String) {
+        val state = SiteMigrationArchive.pendingState(this, url) ?: return
+        val origin = state.optString("origin")
+        if (origin.isBlank() || SiteMigrationArchive.originOf(url) != origin) return
+        if (state.optBoolean("localStorageApplied")) return
+
+        val storage = state.optJSONObject("localStorage") ?: JSONObject()
+        if (storage.length() == 0) {
+            SiteMigrationArchive.markLocalStorageApplied(this, url)
+            return
+        }
+        if (!pendingLocalStorageOrigins.add(origin)) return
+
+        val script = "(function(){try{if(location.origin!==" +
+            JSONObject.quote(origin) +
+            ")return 'origin-mismatch';var data=" +
+            storage.toString() +
+            ";Object.keys(data).forEach(function(k){localStorage.setItem(k,String(data[k]));});return 'ok';}catch(e){return 'error:'+String(e);}})()"
+
+        tab.evaluateJavascript(script) { raw ->
+            pendingLocalStorageOrigins.remove(origin)
+            if (isDestroyed) return@evaluateJavascript
+            val result = runCatching {
+                org.json.JSONTokener(raw.orEmpty()).nextValue() as? String
+            }.getOrNull()
+            if (result == "ok") {
+                SiteMigrationArchive.markLocalStorageApplied(this, url)
+                tab.reload()
+            } else if (result?.startsWith("error:") == true) {
+                android.util.Log.w("MALMigration", "Could not restore localStorage for origin " + origin + ": " + result)
+            }
+        }
+    }
+
     private fun chromiumFailureText(error: Throwable): String {
         val messages = linkedSetOf<String>()
         CefriumRuntime.failureReason()?.takeIf { it.isNotBlank() }
@@ -670,6 +727,7 @@ open class MainActivity : AppCompatActivity() {
         pages.clear()
         tabUrls[page] = url
         selectTab(page)
+        applyPendingCookiesToChromium(page, url)
         page.loadUrl(url)
         if (pinnedMode) applyDisplayMode(true)
     }
@@ -701,38 +759,6 @@ open class MainActivity : AppCompatActivity() {
         selectTab(page)
         page.loadUrl(url)
         if (pinnedMode) applyDisplayMode(true)
-    }
-
-    private fun migrateLegacySitesToChromium() {
-        val urls = linkedSetOf<String>()
-        database.getWebsites().mapNotNullTo(urls) { it.url.takeIf(UrlTools::isHttpOrHttps) }
-        database.getAllShortcuts().mapNotNullTo(urls) { it.url.takeIf(UrlTools::isHttpOrHttps) }
-        database.getLastUrl()?.takeIf(UrlTools::isHttpOrHttps)?.let(urls::add)
-        tabs.forEach { tab ->
-            (tab.url ?: tabUrls[tab])?.takeIf(UrlTools::isHttpOrHttps)?.let(urls::add)
-        }
-
-        if (urls.isEmpty()) {
-            Toast.makeText(this, "没有找到可迁移的网站。先在 MAL 中保存网站或打开一个网页，再试一次。", Toast.LENGTH_LONG).show()
-            return
-        }
-
-        BrowserPrefs.addChromiumMigratedUrls(this, urls)
-        BrowserPrefs.setChromiumEngineEnabled(this, true)
-
-        val currentUrl = if (browserVisible) {
-            (activeWeb.url ?: tabUrls[activeWeb])?.takeIf(UrlTools::isHttpOrHttps)
-        } else null
-
-        Toast.makeText(
-            this,
-            "已将 ${urls.size} 个旧网站设为优先使用 C 引擎。其他网站不受影响；当前网页将立即尝试重新打开。",
-            Toast.LENGTH_LONG
-        ).show()
-
-        if (currentUrl != null) {
-            openMigratedUrlInChromium(currentUrl, forceNew = false)
-        }
     }
 
     private fun configureBrowserTab(tab: BrowserTab = activeWeb) {
@@ -795,6 +821,12 @@ open class MainActivity : AppCompatActivity() {
                 canGoBack: Boolean,
                 canGoForward: Boolean
             ) {
+                if (!loading) {
+                    val loadedUrl = browser.url.orEmpty()
+                    if (UrlTools.isHttpOrHttps(loadedUrl)) {
+                        restorePendingLocalStorage(tab, loadedUrl)
+                    }
+                }
                 if (tab !== activeWeb) return
                 binding.loadingProgress.visibility = if (loading) View.VISIBLE else View.GONE
                 if (!loading) {
@@ -1146,6 +1178,20 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent, initialLaunch: Boolean) {
+        if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
+            startActivity(Intent(this, SiteMigrationActivity::class.java))
+            return
+        }
+        if (intent.action == BrowserPrefs.ACTION_OPEN_MIGRATED_SITE) {
+            val migrationUrl = intent.getStringExtra(BrowserPrefs.EXTRA_MIGRATED_URL)
+                ?.takeIf(UrlTools::isHttpOrHttps)
+            if (migrationUrl != null) {
+                currentShortcutId = null
+                shortcutMode = false
+                openMigratedUrlInChromium(migrationUrl, forceNew = false)
+                return
+            }
+        }
         intent.getStringExtra(EXTRA_RENDERER_RECOVERY_URL)?.takeIf(UrlTools::isHttpOrHttps)?.let { recoveryUrl ->
             intent.removeExtra(EXTRA_RENDERER_RECOVERY_URL)
             currentShortcutId = null

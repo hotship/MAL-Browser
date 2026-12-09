@@ -344,7 +344,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
-                android:text="把已有网页库、桌面快捷方式和当前标签页迁移为优先使用 C 引擎。不会批量同时打开所有网站；当前网页会立即尝试重新打开，其余网站在下次打开时切换。"
+                android:text="打开网站迁移向导，可逐个勾选或全选网站。向导会说明登录状态和网站数据的迁移限制，并提供加密导出、导入和原数据保留方案。"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
@@ -355,7 +355,7 @@
                 android:layout_height="wrap_content"
                 android:minHeight="48dp"
                 android:layout_marginTop="10dp"
-                android:text="迁移旧网站到 C 引擎" />
+                android:text="打开网站迁移向导" />
         </LinearLayout>
 
         <TextView

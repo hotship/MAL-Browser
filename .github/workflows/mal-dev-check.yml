@@ -1,4 +1,4 @@
-name: MAL 3.0.11 Development Build
+name: MAL 3.0.12 Development Build
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
 
 # Only the newest branch revision needs a full Android build.
 concurrency:
-  group: mal-3.0.11-development-${{ github.ref }}
+  group: mal-3.0.12-development-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -127,22 +127,22 @@ jobs:
         run: |
           set -euo pipefail
           test -s app-release.apk
-          sha256sum app-release.apk > MAL-3.0.11-signed-upgrade-candidate.sha256
+          sha256sum app-release.apk > MAL-3.0.12-signed-upgrade-candidate.sha256
 
       - name: Upload signed upgrade candidate APK
         uses: actions/upload-artifact@v4
         with:
-          name: MAL-3.0.11-signed-upgrade-candidate
+          name: MAL-3.0.12-signed-upgrade-candidate
           path: |
             MALBrowser-3.0.9-source/app/build/outputs/apk/release/app-release.apk
-            MALBrowser-3.0.9-source/app/build/outputs/apk/release/MAL-3.0.11-signed-upgrade-candidate.sha256
+            MALBrowser-3.0.9-source/app/build/outputs/apk/release/MAL-3.0.12-signed-upgrade-candidate.sha256
           if-no-files-found: error
           retention-days: 14
 
       - name: Upload debug APK and test reports
         uses: actions/upload-artifact@v4
         with:
-          name: MAL-3.0.11-cefrium-arm64-debug-tests
+          name: MAL-3.0.12-cefrium-arm64-debug-tests
           path: |
             MALBrowser-3.0.9-source/app/build/outputs/apk/debug/*.apk
             MALBrowser-3.0.9-source/app/build/reports/tests/testDebugUnitTest/

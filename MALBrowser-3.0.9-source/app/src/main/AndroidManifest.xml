@@ -67,6 +67,10 @@
             android:exported="false" />
 
         <activity
+            android:name=".SiteMigrationActivity"
+            android:exported="false" />
+
+        <activity
             android:name=".SiteTestActivity"
             android:exported="false" />
 

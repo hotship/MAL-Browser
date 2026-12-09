@@ -1,6 +1,7 @@
 package com.shixu.minibrowser
 
 import android.content.Context
+import android.net.Uri
 
 object BrowserPrefs {
     private const val NAME = "mal_browser_settings"
@@ -15,6 +16,8 @@ object BrowserPrefs {
     private const val KEY_CHROMIUM_MIGRATED_URLS = "chromium_migrated_urls"
 
     const val ACTION_MIGRATE_LEGACY_SITES = "com.shixu.minibrowser.action.MIGRATE_LEGACY_SITES"
+    const val ACTION_OPEN_MIGRATED_SITE = "com.shixu.minibrowser.action.OPEN_MIGRATED_SITE"
+    const val EXTRA_MIGRATED_URL = "com.shixu.minibrowser.extra.MIGRATED_URL"
 
     private const val KEY_GH_OWNER = "backup_github_owner"
     private const val KEY_GH_REPO = "backup_github_repo"
@@ -64,8 +67,24 @@ object BrowserPrefs {
         prefs(context).edit().putStringSet(KEY_CHROMIUM_MIGRATED_URLS, merged).apply()
     }
 
-    fun isChromiumMigratedUrl(context: Context, url: String?): Boolean =
-        !url.isNullOrBlank() && url.trim() in chromiumMigratedUrls(context)
+    fun isChromiumMigratedUrl(context: Context, url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val targetOrigin = canonicalWebOrigin(url) ?: return false
+        return chromiumMigratedUrls(context).any { canonicalWebOrigin(it) == targetOrigin }
+    }
+
+    private fun canonicalWebOrigin(value: String): String? = runCatching {
+        val uri = Uri.parse(value)
+        val scheme = uri.scheme?.lowercase() ?: return@runCatching null
+        val host = uri.host?.lowercase().orEmpty()
+        if ((scheme != "http" && scheme != "https") || host.isBlank() ||
+            uri.encodedAuthority?.contains('@') == true
+        ) return@runCatching null
+        val port = uri.port
+        val includePort = port >= 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+        val authorityHost = if (host.contains(':') && !host.startsWith("[")) "[" + host + "]" else host
+        scheme + "://" + authorityHost + if (includePort) ":" + port else ""
+    }.getOrNull()
 
     fun notificationPermissionAsked(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
     fun setNotificationPermissionAsked(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, value).apply()
