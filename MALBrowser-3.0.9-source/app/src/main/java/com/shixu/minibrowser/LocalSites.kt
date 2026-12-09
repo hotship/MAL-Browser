@@ -304,16 +304,6 @@ internal class LocalSites(private val root: File) {
             return start to end
         }
 
-        private fun parseRange(header: String): Pair<Long?, Long?>? {
-            if (!header.startsWith("bytes=", ignoreCase = true) || header.length > 64) return null
-            val parts = header.substring(6).trim().split('-', limit = 2)
-            if (parts.size != 2 || parts.all { it.isEmpty() }) return null
-            if (parts.any { part -> part.any { it !in '0'..'9' } }) return null
-            val start = parts[0].toLongOrNull() ?: if (parts[0].isEmpty()) null else Long.MAX_VALUE
-            val end = parts[1].toLongOrNull() ?: if (parts[1].isEmpty()) null else Long.MAX_VALUE
-            return start to end
-        }
-
         private fun notFound(): CefriumContentResponse =
             CefriumContentResponse("text/plain", ByteArrayInputStream(ByteArray(0)))
                 .setStatus(404, "Not Found")
