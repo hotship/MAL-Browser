@@ -779,14 +779,7 @@ open class MainActivity : AppCompatActivity() {
                             runCatching { callback.cancel() }
                             return@getCookie
                         }
-                        val safeName = item.suggestedName
-                            ?.substringAfterLast('/')
-                            ?.substringAfterLast('\\\\')
-                            ?.filter { it.code >= 32 && it != '"' }
-                            ?.take(120)
-                        val disposition = safeName?.takeIf { it.isNotBlank() }
-                            ?.let { "attachment; filename=\\\"" + it + "\\\"" }
-                        if (enqueueDownload(url, buildUserAgent(), disposition, item.mimeType, cookie, useWebViewCookies = false)) {
+                        if (enqueueDownload(url, buildUserAgent(), null, item.mimeType, cookie, useWebViewCookies = false)) {
                             delegatedToDownloadManager.add(item.id)
                             callback.cancel()
                         } else {
