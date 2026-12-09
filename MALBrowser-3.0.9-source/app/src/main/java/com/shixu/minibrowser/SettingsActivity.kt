@@ -52,6 +52,7 @@ class SettingsActivity : AppCompatActivity() {
         binding.showStatusBarSwitch.isChecked = BrowserPrefs.showStatusBarInShortcut(this)
         binding.homeColumnsButton.text = "首页每排网页：${BrowserPrefs.homeColumns(this)} 个"
         binding.desktopModeSwitch.isChecked = BrowserPrefs.desktopMode(this)
+        binding.chromiumEngineSwitch.isChecked = BrowserPrefs.chromiumEngineEnabled(this)
         binding.webNotificationsSwitch.isChecked = BrowserPrefs.webNotifications(this)
         binding.keepAliveSwitch.isChecked = BrowserPrefs.keepAlive(this)
         binding.currentVersionText.text = "当前版本 ${BuildConfig.VERSION_NAME} · versionCode ${BuildConfig.VERSION_CODE}"
@@ -154,6 +155,18 @@ class SettingsActivity : AppCompatActivity() {
         binding.desktopModeSwitch.setOnCheckedChangeListener { _, checked ->
             BrowserPrefs.setDesktopMode(this, checked)
             Toast.makeText(this, "重新打开网页后生效。", Toast.LENGTH_SHORT).show()
+        }
+        binding.chromiumEngineSwitch.setOnCheckedChangeListener { _, checked ->
+            BrowserPrefs.setChromiumEngineEnabled(this, checked)
+            if (checked) {
+                MalDialog(this)
+                    .setTitle("已启用实验性 Chromium")
+                    .setMessage("新打开的标签将使用 MAL 内置 Chromium。已有标签和旧 WebView 网站数据不会被替换或删除。普通下载、本地导入网页及部分设备权限仍在迁移验证中；遇到问题可关闭此开关，新标签会恢复使用系统 WebView。")
+                    .setPositiveButton("知道了", null)
+                    .show()
+            } else {
+                Toast.makeText(this, "新标签将恢复使用系统 WebView；已打开的 Chromium 标签不会被强制关闭。", Toast.LENGTH_LONG).show()
+            }
         }
         binding.webNotificationsSwitch.setOnCheckedChangeListener { _, checked ->
             BrowserPrefs.setWebNotifications(this, checked)
