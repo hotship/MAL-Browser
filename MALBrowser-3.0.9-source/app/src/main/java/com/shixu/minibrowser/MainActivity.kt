@@ -780,7 +780,14 @@ open class MainActivity : AppCompatActivity() {
                             runCatching { callback.cancel() }
                             return@getCookie
                         }
-                        if (enqueueDownload(url, buildUserAgent(), null, item.mimeType, cookie, useWebViewCookies = false)) {
+                        val suggestedName = item.suggestedName.orEmpty()
+                            .substringAfterLast('/')
+                            .substringAfterLast('\\')
+                            .replace(Regex("[\\r\\n\\\"]"), "")
+                            .take(120)
+                        val disposition = suggestedName.takeIf { it.isNotBlank() }
+                            ?.let { "attachment; filename=\\\"$it\\\"" }
+                        if (enqueueDownload(url, buildUserAgent(), disposition, item.mimeType, cookie, useWebViewCookies = false)) {
                             delegatedToDownloadManager.add(item.id)
                             callback.cancel()
                         } else {
@@ -2093,7 +2100,9 @@ open class MainActivity : AppCompatActivity() {
         useWebViewCookies: Boolean = true
     ): Boolean {
         if (!UrlTools.isHttpOrHttps(url)) {
-            Toast.makeText(this, "该下载链接无法直接处理。", Toast.LENGTH_LONG).show()
+            runOnUiThread {
+                Toast.makeText(this, "该下载链接无法直接处理。", Toast.LENGTH_LONG).show()
+            }
             return false
         }
         val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
@@ -2108,14 +2117,18 @@ open class MainActivity : AppCompatActivity() {
             cookies?.takeIf { it.isNotBlank() }?.let { addRequestHeader("Cookie", it) }
         }
         val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        return runCatching {
+        val queued = runCatching {
             manager.enqueue(request)
-            Toast.makeText(this, "已开始下载：$fileName", Toast.LENGTH_SHORT).show()
             true
-        }.getOrElse {
-            Toast.makeText(this, "下载启动失败。", Toast.LENGTH_LONG).show()
-            false
+        }.getOrDefault(false)
+        runOnUiThread {
+            Toast.makeText(
+                this,
+                if (queued) "已开始下载：$fileName" else "下载启动失败。",
+                if (queued) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+            ).show()
         }
+        return queued
     }
 
     private fun openExternalScheme(url: String) {
