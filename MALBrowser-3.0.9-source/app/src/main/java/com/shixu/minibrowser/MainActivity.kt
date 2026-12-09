@@ -68,6 +68,8 @@ import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
 import com.cefrium.CefriumNavigationClient
+import com.cefrium.CefriumNavigationRequest
+import com.cefrium.CefriumRendererTerminationStatus
 import com.shixu.minibrowser.web.CefriumNativeWebBridge
 import com.shixu.minibrowser.web.NativeWebBridge
 import com.shixu.minibrowser.web.SiteIdentityHelper
@@ -563,7 +565,7 @@ open class MainActivity : AppCompatActivity() {
         browser.setNavigationClient(object : CefriumNavigationClient {
             override fun onBeforeNavigate(
                 browser: CefriumBrowser,
-                request: CefriumBrowser.NavigationRequest
+                request: CefriumNavigationRequest
             ): Boolean {
                 val url = request.url
                 if (UrlTools.isHttpOrHttps(url) || url.startsWith("about:") ||
@@ -618,11 +620,29 @@ open class MainActivity : AppCompatActivity() {
                 binding.loadingProgress.progress = percent.coerceIn(0, 100)
                 binding.loadingProgress.visibility = if (percent in 1..99) View.VISIBLE else View.GONE
             }
+
+            override fun onRenderProcessTerminated(
+                browser: CefriumBrowser,
+                status: CefriumRendererTerminationStatus,
+                errorCode: Int
+            ) {
+                handleChromiumRendererGone(tab, status, errorCode)
+            }
         })
 
         browser.setChromeClient(object : CefriumChromeClient {
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
                 if (tab === activeWeb) lastPageTitle = title
+            }
+
+            override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
+                val iconUrl = urls.firstOrNull() ?: return
+                browser.downloadImage(iconUrl, 128) { bitmap ->
+                    if (!isDestroyed && tab === activeWeb && bitmap != null) {
+                        tab.setFavicon(bitmap)
+                        lastFavicon = bitmap
+                    }
+                }
             }
 
             override fun onCreateWindow(
@@ -640,8 +660,8 @@ open class MainActivity : AppCompatActivity() {
                 return true
             }
 
-            override fun onCloseWindow(browser: CefriumBrowser) {
-                tabs.firstOrNull { it.chromiumBrowser === browser }?.let { closeTab(it) }
+            override fun onCloseWindow(browser: CefriumBrowser, popup: CefriumBrowser) {
+                tabs.firstOrNull { it.chromiumBrowser === popup }?.let { closeTab(it) }
             }
 
             override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
