@@ -54,6 +54,7 @@ class SiteTestActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!browserDataAvailable()) { finish(); return }
         binding = ActivitySiteTestBinding.inflate(layoutInflater)
         setContentView(binding.root)
         database = BrowserDatabase(this)
@@ -278,6 +279,10 @@ class SiteTestActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        if (!::bridge.isInitialized) {
+            super.onDestroy()
+            return
+        }
         bridge.close()
         if (!rendererGone) {
             runCatching {

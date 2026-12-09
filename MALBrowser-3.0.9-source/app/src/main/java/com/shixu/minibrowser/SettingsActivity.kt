@@ -30,6 +30,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!browserDataAvailable()) { finish(); return }
         binding = ActivitySettingsBinding.inflate(layoutInflater)
         setContentView(binding.root)
         configureInsets()
@@ -225,7 +226,7 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        UpdateManager.resumePendingWork(this)
+        if (::binding.isInitialized) UpdateManager.resumePendingWork(this)
     }
 
     private fun requestNotificationPermissionIfNeeded() {
