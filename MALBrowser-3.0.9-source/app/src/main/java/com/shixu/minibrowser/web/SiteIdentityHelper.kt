@@ -464,9 +464,13 @@ object SiteIdentityHelper {
         referer: String? = null,
         onResult: (Bitmap?) -> Unit
     ) {
-        val candidates = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(12)
-        val svgCandidates = (candidates.filter(::isSvgCandidate) + candidates).distinct().take(4)
-        val remaining = AtomicInteger(if (svgCandidates.isNotEmpty()) 2 else 1)
+        val candidates = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(16)
+        // Local-site URLs are intentionally not fetched with HttpURLConnection. Rasterize
+        // them inside the page origin instead, including PNG/JPEG/WebP/ICO as well as SVG.
+        val pageRasterCandidates = candidates.filter {
+            isSvgCandidate(it) || isLocalPageAsset(it)
+        }.distinct().take(16)
+        val remaining = AtomicInteger(if (pageRasterCandidates.isNotEmpty()) 2 else 1)
         val delivered = AtomicBoolean(false)
 
         fun finish(bitmap: Bitmap?) {
@@ -485,8 +489,8 @@ object SiteIdentityHelper {
             referer = referer
         ) { finish(it) }
 
-        if (svgCandidates.isNotEmpty()) {
-            rasterizeSvgCandidates(webView, svgCandidates) { finish(it) }
+        if (pageRasterCandidates.isNotEmpty()) {
+            rasterizePageImageCandidates(webView, pageRasterCandidates) { finish(it) }
         }
     }
 
@@ -508,7 +512,7 @@ object SiteIdentityHelper {
         }.start()
     }
 
-    private fun rasterizeSvgCandidates(webView: WebView, urls: List<String>, onResult: (Bitmap?) -> Unit) {
+    private fun rasterizePageImageCandidates(webView: WebView, urls: List<String>, onResult: (Bitmap?) -> Unit) {
         if (urls.isEmpty()) {
             onResult(null)
             return
@@ -545,7 +549,10 @@ object SiteIdentityHelper {
                   } catch(e) { tryAt(index + 1); }
                 };
                 img.onerror = function(){ cleanup(); tryAt(index + 1); };
-                try { img.crossOrigin = 'anonymous'; } catch(e) {}
+                try {
+                  var target = new URL(urls[index], document.baseURI);
+                  if (target.protocol !== 'data:' && target.origin !== location.origin) img.crossOrigin = 'anonymous';
+                } catch(e) {}
                 img.src = urls[index];
               }
               tryAt(0);
@@ -695,6 +702,13 @@ object SiteIdentityHelper {
     private fun isSvgCandidate(url: String): Boolean {
         if (url.startsWith("data:image/svg", ignoreCase = true)) return true
         return Regex("\\.svg(?:[?#].*)?$", RegexOption.IGNORE_CASE).containsMatchIn(url)
+    }
+
+    private fun isLocalPageAsset(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host.orEmpty().lowercase()
+        return uri.scheme.equals("file", true) ||
+            host.endsWith(".mal.invalid") || host.endsWith("-mal.invalid")
     }
 
     private fun fetchBitmap(url: String, userAgent: String?, referer: String?): Bitmap? {
