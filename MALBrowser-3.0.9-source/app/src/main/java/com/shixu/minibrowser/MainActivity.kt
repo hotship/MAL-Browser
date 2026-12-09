@@ -931,17 +931,19 @@ open class MainActivity : AppCompatActivity() {
                     if (isActiveTab(tab)) lastFavicon = bitmap
                     val saved = database.getWebsiteByUrl(pageUrl)
                     val quality = if (localSites.isLocalUrl(pageUrl)) 100 else 80
-                    val path = saveWebsiteIcon(
+                    val oldMetadata = siteMetadataRepository.get(pageUrl)
+                    val canReplace = quality >= (oldMetadata?.iconQuality ?: 0)
+                    val path = if (canReplace) saveWebsiteIcon(
                         saved?.let { "site_" + it.id } ?: "identity_" + Integer.toHexString(pageUrl.hashCode()),
                         bitmap
-                    )
+                    ) else null
                     val metadata = siteMetadataRepository.record(
                         pageUrl,
                         title = browser.title,
                         iconUrl = urls.firstOrNull(),
                         iconLocalPath = path,
                         iconSource = "chromium_favicon",
-                        iconQuality = quality,
+                        iconQuality = if (canReplace) quality else null,
                         isLocalSite = localSites.isLocalUrl(pageUrl),
                         metadataStatus = "icon"
                     )
@@ -951,7 +953,7 @@ open class MainActivity : AppCompatActivity() {
                             iconPath = metadata.iconLocalPath ?: saved.iconPath
                         ))
                     }
-                    if (metadata.iconLocalPath == path) {
+                    if (path != null && metadata.iconLocalPath == path) {
                         database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
                             val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
                             val updated = shortcut.copy(iconPath = shortcutPath)
@@ -2831,12 +2833,15 @@ open class MainActivity : AppCompatActivity() {
         if (resolvedTitle.isNotBlank()) lastPageTitle = resolvedTitle
 
         val saved = database.getWebsiteByUrl(url)
-        val candidateIconPath = bitmap?.let {
+        val oldMetadata = siteMetadataRepository.get(url)
+        val normalizedQuality = iconQuality.coerceIn(0, 100)
+        val canReplaceIcon = bitmap != null && normalizedQuality >= (oldMetadata?.iconQuality ?: 0)
+        val candidateIconPath = if (canReplaceIcon) bitmap?.let {
             saveWebsiteIcon(
                 saved?.let { site -> "site_" + site.id } ?: "identity_" + Integer.toHexString(url.hashCode()),
                 it
             )
-        }
+        } else null
         val metadata = siteMetadataRepository.record(
             url,
             title = resolvedTitle,
@@ -2847,11 +2852,11 @@ open class MainActivity : AppCompatActivity() {
             iconUrl = iconUrl,
             iconLocalPath = candidateIconPath,
             iconSource = iconSource,
-            iconQuality = if (bitmap != null) iconQuality else null,
+            iconQuality = if (canReplaceIcon) normalizedQuality else null,
             isLocalSite = localSites.isLocalUrl(url),
             metadataStatus = if (bitmap != null) "resolved" else "title-only"
         )
-        val acceptedIcon = bitmap != null && candidateIconPath != null &&
+        val acceptedIcon = canReplaceIcon && candidateIconPath != null &&
             metadata.iconLocalPath == candidateIconPath
         if (acceptedIcon) {
             lastFavicon = bitmap

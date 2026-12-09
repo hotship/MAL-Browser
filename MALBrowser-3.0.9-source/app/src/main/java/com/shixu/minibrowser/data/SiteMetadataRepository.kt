@@ -39,7 +39,11 @@ class SiteMetadataRepository(private val database: BrowserDatabase) {
             shortName = shortName?.takeIf(String::isNotBlank) ?: old?.shortName,
             iconUrl = iconUrl?.takeIf(String::isNotBlank) ?: old?.iconUrl,
             iconLocalPath = if (acceptsIcon) iconLocalPath else old?.iconLocalPath,
-            iconSource = iconSource?.takeIf(String::isNotBlank) ?: old?.iconSource,
+            iconSource = if (acceptsIcon) {
+                iconSource?.takeIf(String::isNotBlank) ?: old?.iconSource
+            } else {
+                old?.iconSource ?: iconSource?.takeIf(String::isNotBlank)
+            },
             iconQuality = if (acceptsIcon) (iconQuality ?: 0).coerceIn(0, 100) else old?.iconQuality ?: 0,
             isLocalSite = isLocalSite ?: old?.isLocalSite ?: false,
             localRoot = localRoot?.takeIf(String::isNotBlank) ?: old?.localRoot,
