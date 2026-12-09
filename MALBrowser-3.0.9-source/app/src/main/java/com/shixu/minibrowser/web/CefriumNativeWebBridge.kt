@@ -28,8 +28,9 @@ internal class CefriumNativeWebBridge(
             CefriumBrowser.QueryOriginPolicy.anyOrigin(),
             object : CefriumBrowser.QueryHandler {
                 override fun onQuery(
-                    browser: CefriumBrowser,
+                    queryId: Long,
                     request: String,
+                    origin: String,
                     callback: CefriumBrowser.QueryCallback
                 ): Boolean {
                     val result = handle(request)
