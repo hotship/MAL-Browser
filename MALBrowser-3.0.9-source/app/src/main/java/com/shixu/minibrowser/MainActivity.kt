@@ -83,13 +83,13 @@ open class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var database: BrowserDatabase
-    private lateinit var activeWeb: WebView
+    private lateinit var activeWeb: BrowserTab
     private val pages by lazy { BrowserPages(binding.root) }
-    private val tabs = mutableListOf<WebView>()
-    private val bridges = mutableMapOf<WebView, NativeWebBridge>()
-    private val deferredLoads = mutableSetOf<WebView>()
+    private val tabs = mutableListOf<BrowserTab>()
+    private val bridges = mutableMapOf<BrowserTab, NativeWebBridge>()
+    private val deferredLoads = mutableSetOf<BrowserTab>()
     private var gridGeneration = 0
-    private val tabUrls = mutableMapOf<WebView, String>()
+    private val tabUrls = mutableMapOf<BrowserTab, String>()
 
     private var fullscreen = false
     private val localSites by lazy { LocalSites(this) }
@@ -105,11 +105,11 @@ open class MainActivity : AppCompatActivity() {
     // Keyboard inset is tracked separately so edge-to-edge WebView pages can resize above the IME.
     private var lastImeBottom = 0
     private var cutout = Insets.NONE
-    private var edgePage: WebView? = null
+    private var edgePage: BrowserTab? = null
     private var edgeUrl: String? = null
     private val topEdge = TopEdge()
     private var edgeStops: IntArray? = null
-    private var clearancePage: WebView? = null
+    private var clearancePage: BrowserTab? = null
     private var clearanceUrl: String? = null
     private var clearanceWidth = 0
     private var clearancePx = 0
@@ -136,7 +136,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
-    private var fileChooserPage: WebView? = null
+    private var fileChooserPage: BrowserTab? = null
     private var cameraPhotoUri: Uri? = null
     private var pendingFileChooserParams: WebChromeClient.FileChooserParams? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
@@ -199,8 +199,9 @@ open class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         database = BrowserDatabase(this)
         iconDecodeExecutor.execute { runCatching { TemporaryCache.pruneCamera(cacheDir) } }
-        activeWeb = binding.webView
+        activeWeb = BrowserTab(this, WebView(this))
         tabs.add(activeWeb)
+        binding.tabHost.addView(activeWeb)
         database.addCategory("未分类")
 
         configureSystemInsets()
@@ -218,10 +219,7 @@ open class MainActivity : AppCompatActivity() {
         val session = launchState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
         if (session.isNotEmpty()) {
             session.forEachIndexed { index, url ->
-                val tab = if (index == 0) activeWeb else WebView(this).also {
-                    binding.tabHost.addView(it)
-                    configureWebView(it)
-                    tabs.add(it)
+                val tab = if (index == 0) activeWeb else createBrowserTab().also {
                     it.visibility = View.GONE
                 }
                 tabUrls[tab] = url
@@ -351,13 +349,13 @@ open class MainActivity : AppCompatActivity() {
         iconCache.evictAll()
         if (!mainRendererGone) {
             runCatching {
-                activeWeb.apply {
+                activeWeb.webView.apply {
                     stopLoading()
                     removeJavascriptInterface(NativeWebBridge.INTERFACE_NAME)
                     webChromeClient = null
                     webViewClient = WebViewClient()
-                    destroy()
                 }
+                activeWeb.destroy()
             }
         }
         database.close()
@@ -530,9 +528,18 @@ open class MainActivity : AppCompatActivity() {
     }
 
     @Suppress("SetJavaScriptEnabled")
-    private fun configureWebView(target: WebView = activeWeb) {
+    private fun createBrowserTab(): BrowserTab {
+        val tab = BrowserTab(this, WebView(this))
+        tabs.add(tab)
+        binding.tabHost.addView(tab)
+        configureWebView(tab)
+        return tab
+    }
+
+    private fun configureWebView(tab: BrowserTab = activeWeb) {
+        val target = tab.webView
         val nativeBridge = NativeWebBridge(this, { target }, { BrowserPrefs.webNotifications(this) })
-        bridges[target] = nativeBridge
+        bridges[tab] = nativeBridge
         if (BuildConfig.DEBUG) WebView.setWebContentsDebuggingEnabled(true)
         WebViewCompatibility.applyVisibleProfile(
             webView = target,
@@ -546,8 +553,8 @@ open class MainActivity : AppCompatActivity() {
         }
         target.addJavascriptInterface(nativeBridge, NativeWebBridge.INTERFACE_NAME)
         NativeWebBridge.installDocumentStartScript(target)
-        target.setOnScrollChangeListener { _, _, _, _, _ ->
-            if (target === activeWeb) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
+        tab.setOnPageScrollChangeListener {
+            if (tab === activeWeb) lastPageScrollAt = android.os.SystemClock.uptimeMillis()
         }
 
         target.webViewClient = object : WebViewClient() {
@@ -555,11 +562,11 @@ open class MainActivity : AppCompatActivity() {
                 localSites.response(request) ?: super.shouldInterceptRequest(view, request)
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                if (clearancePage === view) clearancePage = null
+                if (clearancePage === tab) clearancePage = null
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
-                if (url != null) tabUrls[view] = url
-                if (view === activeWeb) { pendingWebPermissionRequest?.deny(); pendingWebPermissionRequest = null }
-                if (view !== activeWeb) return
+                if (url != null) tabUrls[tab] = url
+                if (tab === activeWeb) { pendingWebPermissionRequest?.deny(); pendingWebPermissionRequest = null }
+                if (tab !== activeWeb) return
                 lastPageTitle = ""
                 lastFavicon = null
                 binding.loadingProgress.visibility = View.VISIBLE
@@ -579,14 +586,14 @@ open class MainActivity : AppCompatActivity() {
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (!shortcutMode || BrowserPrefs.showStatusBarInShortcut(this@MainActivity)) {
-                    view.postDelayed({ updatePageChromeColor(view) }, 120L)
+                    tab.postDelayed({ updatePageChromeColor(tab) }, 120L)
                 }
             }
 
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
-                if (view !== activeWeb) return
+                if (tab !== activeWeb) return
                 binding.loadingProgress.visibility = View.GONE
                 if (UrlTools.isHttpOrHttps(url)) {
                     if (pendingCookieWrite?.isDone != false) {
@@ -605,26 +612,26 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                return handleMainRendererGone(view, detail)
+                return handleMainRendererGone(tab, detail)
             }
         }
 
         target.webChromeClient = object : WebChromeClient() {
             override fun onReceivedTitle(view: WebView, title: String?) {
-                if (view !== activeWeb) return
+                if (tab !== activeWeb) return
                 lastPageTitle = title.orEmpty()
 
                 super.onReceivedTitle(view, title)
             }
 
             override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
-                if (view !== activeWeb) return
+                if (tab !== activeWeb) return
                 lastFavicon = icon
                 super.onReceivedIcon(view, icon)
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                if (view !== activeWeb) return
+                if (tab !== activeWeb) return
                 binding.loadingProgress.progress = newProgress
                 binding.loadingProgress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
                 super.onProgressChanged(view, newProgress)
@@ -637,7 +644,7 @@ open class MainActivity : AppCompatActivity() {
             ): Boolean {
                 cancelWebFileChooser()
                 fileChooserCallback = filePathCallback
-                fileChooserPage = webView
+                fileChooserPage = tab
                 val wantsCameraCapture = fileChooserParams.isCaptureEnabled && acceptsImages(fileChooserParams)
                 if (wantsCameraCapture &&
                     ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED
@@ -649,7 +656,7 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onPermissionRequest(request: PermissionRequest) {
-                runOnUiThread { if (target === activeWeb && browserVisible) promptWebPermissions(request) else request.deny() }
+                runOnUiThread { if (tab === activeWeb && browserVisible) promptWebPermissions(request) else request.deny() }
             }
 
             override fun onPermissionRequestCanceled(request: PermissionRequest) {
@@ -1309,7 +1316,7 @@ open class MainActivity : AppCompatActivity() {
         } else Toast.makeText(this, "无法请求添加桌面快捷方式。", Toast.LENGTH_LONG).show()
     }
 
-    private fun updatePageChromeColor(view: WebView) {
+    private fun updatePageChromeColor(view: BrowserTab) {
         if (mainRendererGone) return
         if (shortcutMode && !BrowserPrefs.showStatusBarInShortcut(this)) return
         val script = """
@@ -1358,7 +1365,7 @@ open class MainActivity : AppCompatActivity() {
         if (clearancePage === activeWeb && clearanceUrl == activeWeb.url && clearanceWidth == activeWeb.width)
             clearancePx else 0
 
-    private fun probeClearance(page: WebView) {
+    private fun probeClearance(page: BrowserTab) {
         val now = android.os.SystemClock.uptimeMillis()
         if (cutout.top == 0 || !(fullscreen || shortcutMode) || now < probeAfter) return
         probeAfter = now + 1200
@@ -1427,28 +1434,25 @@ open class MainActivity : AppCompatActivity() {
         if (browserVisible && (!shortcutMode || BrowserPrefs.showStatusBarInShortcut(this))) applySystemUiMode()
     }
 
-    private fun handleMainRendererGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-        val active = view === activeWeb
+    private fun handleMainRendererGone(tab: BrowserTab, detail: RenderProcessGoneDetail): Boolean {
+        val active = tab === activeWeb
         val wasShortcut = shortcutMode
         val wasFullscreen = fullscreen
-        if (fileChooserPage === view) cancelWebFileChooser()
-        deferredLoads.remove(view)
-        val brokenUrl = tabUrls.remove(view)
-        tabs.remove(view)
-        if (clearancePage === view) clearancePage = null
-        if (edgePage === view) edgePage = null
-        pages.forget(view)
-        bridges.remove(view)?.close()
-        (view.parent as? ViewGroup)?.removeView(view)
-        view.destroy()
+        if (fileChooserPage === tab) cancelWebFileChooser()
+        deferredLoads.remove(tab)
+        val brokenUrl = tabUrls.remove(tab)
+        tabs.remove(tab)
+        if (clearancePage === tab) clearancePage = null
+        if (edgePage === tab) edgePage = null
+        pages.forget(tab)
+        bridges.remove(tab)?.close()
+        (tab.parent as? ViewGroup)?.removeView(tab)
+        tab.destroy()
         if (active && !isFinishing && !isDestroyed) {
             browserVisible = false
             if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
             // Other views may share the failed renderer. Keep their callbacks independent.
-            activeWeb = WebView(this)
-            tabs.add(activeWeb)
-            binding.tabHost.addView(activeWeb)
-            configureWebView(activeWeb)
+            activeWeb = createBrowserTab()
             showHome()
             if (!brokenUrl.isNullOrBlank() && UrlTools.isHttpOrHttps(brokenUrl)) {
                 val replacement = activeWeb
@@ -1471,7 +1475,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun resolveVisiblePageIdentity(view: WebView, url: String) {
         SiteIdentityHelper.requestPageMeta(view, url) { meta ->
-            if (view !== activeWeb || view.url != url || isDestroyed) return@requestPageMeta
+            if (view !== activeWeb.webView || view.url != url || isDestroyed) return@requestPageMeta
             val resolvedTitle = meta.bestTitle.ifBlank { SiteIdentityHelper.cleanDisplayName(lastPageTitle, url) }
             if (resolvedTitle.isNotBlank()) {
                 lastPageTitle = resolvedTitle
@@ -1495,7 +1499,7 @@ open class MainActivity : AppCompatActivity() {
                 urls = meta.iconUrls,
                 referer = url
             ) { bitmap ->
-                if (!isDestroyed && view === activeWeb && view.url == url && bitmap != null) {
+                if (!isDestroyed && view === activeWeb.webView && view.url == url && bitmap != null) {
                     val saved = database.getWebsiteByUrl(url)
                     if (saved != null && saved.iconPath == null) {
                         val path = saveWebsiteIcon("site_" + saved.id, bitmap)
@@ -1757,19 +1761,13 @@ open class MainActivity : AppCompatActivity() {
 
     private fun newTab(url: String) {
         pages.clear()
-        val page = if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) activeWeb else {
-            WebView(this).also {
-                tabs.add(it)
-                binding.tabHost.addView(it)
-                configureWebView(it)
-            }
-        }
+        val page = if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) activeWeb else createBrowserTab()
         tabUrls[page] = url
         selectTab(page)
         page.loadUrl(url)
     }
 
-    private fun selectTab(page: WebView) {
+    private fun selectTab(page: BrowserTab) {
         if (activeWeb !== page) {
             if (browserVisible && !mainRendererGone) pages.capture(activeWeb)
             activeWeb.onPause()
@@ -1790,15 +1788,12 @@ open class MainActivity : AppCompatActivity() {
         updateNavButtons()
     }
 
-    private fun closeTab(page: WebView) {
+    private fun closeTab(page: BrowserTab) {
         val index = tabs.indexOf(page)
         if (index < 0) return
         if (fileChooserPage === page) cancelWebFileChooser()
         if (tabs.size == 1) {
-            val empty = WebView(this)
-            binding.tabHost.addView(empty)
-            tabs.add(empty)
-            configureWebView(empty)
+            createBrowserTab()
         }
         tabs.remove(page)
         if (activeWeb === page) selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])
@@ -2182,8 +2177,8 @@ open class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "剪贴板中没有文本", Toast.LENGTH_SHORT).show()
             return
         }
-        page.requestFocus()
-        val connection = page.onCreateInputConnection(EditorInfo())
+        page.requestPageFocus()
+        val connection = page.createPageInputConnection(EditorInfo())
         if (connection == null || !connection.commitText(text, 1))
             Toast.makeText(this, "请先点选网页输入框", Toast.LENGTH_SHORT).show()
     }
