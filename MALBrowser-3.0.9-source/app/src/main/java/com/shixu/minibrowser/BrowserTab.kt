@@ -128,8 +128,9 @@ internal class BrowserTab private constructor(
             }.getOrNull()
             callback(bitmap)
         } else {
-            chromiumBrowser?.takeUnless { it.isClosed() }?.captureBitmap(callback)
-                ?: callback(null)
+            val browser = chromiumBrowser?.takeUnless { it.isClosed() }
+            if (browser == null) callback(null)
+            else browser.captureBitmap(CefriumBrowser.BitmapCallback { bitmap -> callback(bitmap) })
         }
     }
 
