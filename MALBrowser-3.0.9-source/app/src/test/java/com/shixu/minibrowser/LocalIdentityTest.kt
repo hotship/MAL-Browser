@@ -123,7 +123,7 @@ class LocalIdentityTest {
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
 
         assertEquals("本地 PWA", info.title)
-        assertEquals("完整应用名称", info.name)
+        assertEquals("manifest parse diagnostic: $info", "完整应用名称", info.name)
         assertEquals("短名称", info.shortName)
         assertEquals("../pages/index.html", info.startUrl)
         assertEquals("../", info.scope)
