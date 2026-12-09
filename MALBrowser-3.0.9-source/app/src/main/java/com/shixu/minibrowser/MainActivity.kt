@@ -786,7 +786,7 @@ open class MainActivity : AppCompatActivity() {
                             .replace(Regex("[\\r\\n\\\"]"), "")
                             .take(120)
                         val disposition = suggestedName.takeIf { it.isNotBlank() }
-                            ?.let { "attachment; filename=\\\"$it\\\"" }
+                            ?.let { "attachment; filename=\"$it\"" }
                         if (enqueueDownload(url, buildUserAgent(), disposition, item.mimeType, cookie, useWebViewCookies = false)) {
                             delegatedToDownloadManager.add(item.id)
                             callback.cancel()
