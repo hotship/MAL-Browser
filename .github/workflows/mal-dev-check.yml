@@ -27,7 +27,11 @@ jobs:
       - name: Install Android SDK 37
         run: |
           yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platform-tools" "platforms;android-37"
+          sdkmanager "platform-tools" "platforms;android-37.0" "build-tools;37.0.0"
+          # API 37 is published as android-37.0; AGP resolves compileSdk 37 as android-37.
+          if [ -d "$ANDROID_HOME/platforms/android-37.0" ] && [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
 
       - name: Download and verify official Gradle 9.7.1
         shell: bash
