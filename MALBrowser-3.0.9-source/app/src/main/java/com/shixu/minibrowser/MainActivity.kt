@@ -782,7 +782,7 @@ open class MainActivity : AppCompatActivity() {
                 runCatching {
                     browser.evaluateJavaScript("navigator.userAgent") { rawUserAgent ->
                         val userAgent = runCatching {
-                            org.json.JSONTokener(rawUserAgent).nextValue() as? String
+                            org.json.JSONTokener(rawUserAgent.orEmpty()).nextValue() as? String
                         }.getOrNull() ?: buildUserAgent().takeIf { BrowserPrefs.desktopMode(this@MainActivity) }
                         runCatching {
                             browser.profile.cookieManager.getCookie(url) { cookie ->
