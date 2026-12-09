@@ -630,7 +630,7 @@ open class MainActivity : AppCompatActivity() {
         cefriumBridges[tab] = bridge
         bridge.install(browser)
         browser.setMediaPlaybackRequiresUserGesture(true)
-        browser.setUserAgentOverride(buildUserAgent())
+        browser.setUserAgentOverride(buildUserAgent().takeIf { BrowserPrefs.desktopMode(this) })
         browser.setNavigationClient(object : CefriumNavigationClient {
             override fun onBeforeNavigate(
                 browser: CefriumBrowser,
@@ -2175,7 +2175,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun applyUserAgentSetting() {
-        activeWeb.setUserAgentOverride(buildUserAgent())
+        activeWeb.setUserAgentOverride(buildUserAgent().takeIf { BrowserPrefs.desktopMode(this) })
     }
 
     private fun buildUserAgent(): String = WebViewCompatibility.buildBrowserLikeUserAgent(this)
