@@ -1971,6 +1971,8 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         denyPendingCefriumPermission()
+        pendingCefriumPermissionRequest = request
+        pendingCefriumPermissionTab = tab
         val labels = buildList {
             if (CefriumPermission.CAMERA in wanted) add("相机")
             if (CefriumPermission.MICROPHONE in wanted) add("麦克风")
@@ -1982,8 +1984,13 @@ open class MainActivity : AppCompatActivity() {
         MalDialog(this)
             .setTitle("网页权限请求")
             .setMessage(host + " 请求使用" + labels.joinToString("、") + "。是否允许？")
-            .setNegativeButton("拒绝") { _, _ -> runCatching { request.deny() } }
+            .setNegativeButton("拒绝") { _, _ -> denyPendingCefriumPermission(tab) }
             .setPositiveButton("允许") { _, _ ->
+                if (pendingCefriumPermissionRequest !== request || tab !== activeWeb || !browserVisible) {
+                    runCatching { request.deny() }
+                    denyPendingCefriumPermission(tab)
+                    return@setPositiveButton
+                }
                 val androidPermissions = buildList {
                     if (CefriumPermission.CAMERA in wanted) add(Manifest.permission.CAMERA)
                     if (CefriumPermission.MICROPHONE in wanted) add(Manifest.permission.RECORD_AUDIO)
@@ -1999,10 +2006,10 @@ open class MainActivity : AppCompatActivity() {
                     ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
                 }
                 if (missing.isEmpty()) {
+                    pendingCefriumPermissionRequest = null
+                    pendingCefriumPermissionTab = null
                     runCatching { request.grant() }
                 } else {
-                    pendingCefriumPermissionRequest = request
-                    pendingCefriumPermissionTab = tab
                     cefriumPermissionLauncher.launch(missing.toTypedArray())
                 }
             }

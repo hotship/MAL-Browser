@@ -204,13 +204,15 @@ internal class LocalSites(private val root: File) {
         override fun serve(request: CefriumContentRequest): CefriumContentResponse {
             val decoded = runCatching { Uri.decode(request.path.orEmpty()) }.getOrNull() ?: return notFound()
             val raw = decoded.substringBefore('?').substringBefore('#').replace('\\', '/').trimStart('/')
-            val relative = if (raw.isBlank()) "index.html" else raw
+            val trimmed = raw.trimEnd('/')
+            val relative = if (trimmed.isBlank()) "index.html" else trimmed
             val parts = relative.split('/')
             if (relative.length > 2048 || relative.any { it.code == 0 } ||
                 parts.any { it.isBlank() || it == "." || it == ".." }
             ) return notFound()
 
-            val file = runCatching { File(base, relative).canonicalFile }.getOrNull() ?: return notFound()
+            val candidate = runCatching { File(base, relative).canonicalFile }.getOrNull() ?: return notFound()
+            val file = if (candidate.isDirectory) File(candidate, "index.html").canonicalFile else candidate
             if (!file.isFile || !file.path.startsWith(basePrefix)) return notFound()
 
             val extension = file.extension.lowercase()
