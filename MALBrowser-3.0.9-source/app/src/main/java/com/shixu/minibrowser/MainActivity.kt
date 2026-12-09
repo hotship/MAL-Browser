@@ -58,6 +58,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.shixu.minibrowser.backup.BackupManager
 import com.shixu.minibrowser.backup.BackupScheduler
 import com.shixu.minibrowser.data.BrowserDatabase
+import com.shixu.minibrowser.data.SiteMetadataRepository
 import com.shixu.minibrowser.data.SavedWebsite
 import com.shixu.minibrowser.data.WebsiteShortcut
 import com.shixu.minibrowser.databinding.ActivityMainBinding
@@ -94,6 +95,7 @@ open class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var database: BrowserDatabase
+    private val siteMetadataRepository by lazy { SiteMetadataRepository(database) }
     private lateinit var activeWeb: BrowserTab
     private val pages by lazy { BrowserPages(binding.root) }
 
@@ -909,6 +911,15 @@ open class MainActivity : AppCompatActivity() {
         browser.setChromeClient(object : CefriumChromeClient {
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
                 if (isActiveTab(tab)) lastPageTitle = title
+                val pageUrl = browser.url ?: tabUrls[tab]
+                if (!pageUrl.isNullOrBlank()) {
+                    siteMetadataRepository.record(
+                        pageUrl,
+                        title = title,
+                        isLocalSite = localSites.isLocalUrl(pageUrl),
+                        metadataStatus = "title"
+                    )
+                }
             }
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
@@ -919,16 +930,34 @@ open class MainActivity : AppCompatActivity() {
                     tab.setFavicon(bitmap)
                     if (isActiveTab(tab)) lastFavicon = bitmap
                     val saved = database.getWebsiteByUrl(pageUrl)
+                    val quality = if (localSites.isLocalUrl(pageUrl)) 100 else 80
+                    val path = saveWebsiteIcon(
+                        saved?.let { "site_" + it.id } ?: "identity_" + Integer.toHexString(pageUrl.hashCode()),
+                        bitmap
+                    )
+                    val metadata = siteMetadataRepository.record(
+                        pageUrl,
+                        title = browser.title,
+                        iconUrl = urls.firstOrNull(),
+                        iconLocalPath = path,
+                        iconSource = "chromium_favicon",
+                        iconQuality = quality,
+                        isLocalSite = localSites.isLocalUrl(pageUrl),
+                        metadataStatus = "icon"
+                    )
                     if (saved != null) {
-                        // A real Chromium icon must be allowed to replace an old placeholder.
-                        val path = saveWebsiteIcon("site_" + saved.id, bitmap)
-                        if (path != null) database.upsertWebsite(saved.copy(iconPath = path))
+                        database.upsertWebsite(saved.copy(
+                            title = metadata.title?.takeIf { it.isNotBlank() } ?: saved.title,
+                            iconPath = metadata.iconLocalPath ?: saved.iconPath
+                        ))
                     }
-                    database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
-                        val path = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
-                        val updated = shortcut.copy(iconPath = path)
-                        database.upsertShortcut(updated)
-                        if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this@MainActivity, updated) }
+                    if (metadata.iconLocalPath == path) {
+                        database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
+                            val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
+                            val updated = shortcut.copy(iconPath = shortcutPath)
+                            database.upsertShortcut(updated)
+                            if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this@MainActivity, updated) }
+                        }
                     }
                 }
             }
@@ -2786,34 +2815,69 @@ open class MainActivity : AppCompatActivity() {
         url: String,
         title: String,
         bitmap: Bitmap?,
-        onComplete: ((String, Bitmap?) -> Unit)? = null
+        onComplete: ((String, Bitmap?) -> Unit)? = null,
+        iconSource: String = "manual_refresh",
+        iconQuality: Int = 80,
+        iconUrl: String? = null,
+        name: String? = null,
+        shortName: String? = null,
+        startUrl: String? = null,
+        scope: String? = null
     ) {
         if (!isCurrentPage(tab, url)) return
         val resolvedTitle = title.trim().take(160).ifBlank {
             SiteIdentityHelper.cleanDisplayName(lastPageTitle, url)
         }
         if (resolvedTitle.isNotBlank()) lastPageTitle = resolvedTitle
-        if (bitmap != null) {
+
+        val saved = database.getWebsiteByUrl(url)
+        val candidateIconPath = bitmap?.let {
+            saveWebsiteIcon(
+                saved?.let { site -> "site_" + site.id } ?: "identity_" + Integer.toHexString(url.hashCode()),
+                it
+            )
+        }
+        val metadata = siteMetadataRepository.record(
+            url,
+            title = resolvedTitle,
+            name = name,
+            shortName = shortName,
+            startUrl = startUrl,
+            scope = scope,
+            iconUrl = iconUrl,
+            iconLocalPath = candidateIconPath,
+            iconSource = iconSource,
+            iconQuality = if (bitmap != null) iconQuality else null,
+            isLocalSite = localSites.isLocalUrl(url),
+            metadataStatus = if (bitmap != null) "resolved" else "title-only"
+        )
+        val acceptedIcon = bitmap != null && candidateIconPath != null &&
+            metadata.iconLocalPath == candidateIconPath
+        if (acceptedIcon) {
             lastFavicon = bitmap
             tab.setFavicon(bitmap)
         }
 
-        val saved = database.getWebsiteByUrl(url)
         if (saved != null) {
-            val iconPath = bitmap?.let { saveWebsiteIcon("site_" + saved.id, it) } ?: saved.iconPath
-            database.upsertWebsite(saved.copy(title = resolvedTitle.ifBlank { saved.title }, iconPath = iconPath))
+            database.upsertWebsite(saved.copy(
+                title = resolvedTitle.ifBlank { saved.title },
+                iconPath = metadata.iconLocalPath ?: saved.iconPath
+            ))
         }
         database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
-            val iconPath = bitmap?.let { saveShortcutIcon(shortcut.shortcutId, it) } ?: shortcut.iconPath
+            val iconPath = if (acceptedIcon) saveShortcutIcon(shortcut.shortcutId, bitmap) ?: shortcut.iconPath
+                else shortcut.iconPath
             val updated = shortcut.copy(
                 title = resolvedTitle.ifBlank { shortcut.title },
                 iconPath = iconPath
             )
             database.upsertShortcut(updated)
-            if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this, updated) }
+            if (updated.pinConfirmed && acceptedIcon) {
+                runCatching { ShortcutManagerHelper.updateShortcut(this, updated) }
+            }
         }
         if (!browserVisible) refreshHome()
-        onComplete?.invoke(resolvedTitle, bitmap)
+        onComplete?.invoke(resolvedTitle, if (acceptedIcon) bitmap else null)
     }
 
     private fun refreshCurrentPageIdentity(onComplete: ((String, Bitmap?) -> Unit)? = null) {
@@ -2843,7 +2907,12 @@ open class MainActivity : AppCompatActivity() {
                 SiteIdentityHelper.fetchBestBitmapForPage(web, candidates, url) { bitmap ->
                     if (!isCurrentPage(tab, url)) return@fetchBestBitmapForPage
                     val resolved = bitmap ?: localBitmap
-                    applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
+                    applyRefreshedIdentity(
+                        tab, url, title, resolved, completeOnce,
+                        iconSource = localInfo?.iconSource ?: "webview_dom_manifest",
+                        iconQuality = if (resolved != null) maxOf(localInfo?.iconQuality ?: 0, 80) else 0,
+                        iconUrl = candidates.firstOrNull()
+                    )
                     Toast.makeText(
                         this,
                         if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
@@ -2868,7 +2937,20 @@ open class MainActivity : AppCompatActivity() {
             SiteIdentityHelper.fetchBestBitmapForChromium(browser, url, candidates) { bitmap ->
                 if (!isCurrentPage(tab, url)) return@fetchBestBitmapForChromium
                 val resolved = bitmap ?: localBitmap
-                applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
+                applyRefreshedIdentity(
+                    tab, url, title, resolved, completeOnce,
+                    iconSource = when {
+                        localInfo != null -> localInfo.iconSource
+                        !meta?.name.isNullOrBlank() || !meta?.shortName.isNullOrBlank() -> "web_manifest"
+                        else -> "chromium_favicon"
+                    },
+                    iconQuality = if (resolved != null) maxOf(localInfo?.iconQuality ?: 0, if (!meta?.name.isNullOrBlank()) 95 else 85) else 0,
+                    iconUrl = candidates.firstOrNull(),
+                    name = meta?.name ?: localInfo?.name,
+                    shortName = meta?.shortName ?: localInfo?.shortName,
+                    startUrl = meta?.startUrl ?: localInfo?.startUrl,
+                    scope = meta?.scope ?: localInfo?.scope
+                )
                 Toast.makeText(
                     this,
                     if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
@@ -2878,17 +2960,25 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun localMetadata(folder: File, entry: String, fallback: String): Pair<String, String?> {
-        val info = runCatching { LocalIdentity.read(folder, entry, fallback) }
-            .getOrElse { return fallback to null }
+    private data class LocalMetadataResult(
+        val title: String,
+        val iconPath: String?,
+        val info: LocalIdentity.Info?
+    )
+
+    private fun localMetadata(folder: File, entry: String, fallback: String): LocalMetadataResult {
+        val info = runCatching { LocalIdentity.read(folder, entry, fallback) }.getOrNull()
+            ?: return LocalMetadataResult(fallback, null, null)
         val bitmap = decodeLocalIdentity(info)
-        return info.title to saveWebsiteIcon("local_" + folder.name, bitmap)
+        return LocalMetadataResult(info.title, saveWebsiteIcon("local_" + folder.name, bitmap), info)
     }
 
     private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
         importWorker.execute {
             val fallback = name.ifBlank { entry.substringAfterLast('/') }
-            val (title, icon) = localMetadata(site.folder, entry, fallback)
+            val identity = localMetadata(site.folder, entry, fallback)
+            val title = identity.title
+            val icon = identity.iconPath
             val large = File(site.folder, entry).length() >= 8L * 1024 * 1024
             runOnUiThread {
                 if (isDestroyed || isFinishing) { discardImport(site); return@runOnUiThread }
@@ -2897,6 +2987,27 @@ open class MainActivity : AppCompatActivity() {
                     val selected = database.ensureCategory(category)
                     check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
                         category = selected, createdAt = System.currentTimeMillis())) >= 0)
+                    val info = identity.info
+                    val firstIcon = info?.iconCandidates?.firstOrNull()
+                    val iconReference = firstIcon?.dataUri
+                        ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
+                    siteMetadataRepository.record(
+                        url,
+                        canonicalUrl = url,
+                        startUrl = info?.startUrl,
+                        scope = info?.scope,
+                        title = title,
+                        name = info?.name,
+                        shortName = info?.shortName,
+                        iconUrl = iconReference,
+                        iconLocalPath = icon,
+                        iconSource = info?.iconSource ?: "local_html",
+                        iconQuality = if (icon != null) info?.iconQuality else null,
+                        isLocalSite = true,
+                        localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
+                        localEntry = entry,
+                        metadataStatus = if (icon != null) "resolved" else "icon-pending"
+                    )
                     localIndex.edit().putString(url, title).apply()
                     selected
                 }
