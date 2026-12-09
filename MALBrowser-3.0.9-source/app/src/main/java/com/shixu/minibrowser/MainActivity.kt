@@ -912,17 +912,23 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
-                val iconUrl = urls.firstOrNull() ?: return
-                browser.downloadImage(iconUrl, 128) { _, bitmap ->
-                    if (!isDestroyed && isActiveTab(tab) && bitmap != null) {
-                        tab.setFavicon(bitmap)
-                        lastFavicon = bitmap
-                        val pageUrl = browser.url ?: tabUrls[tab]
-                        val saved = pageUrl?.let(database::getWebsiteByUrl)
-                        if (saved != null && saved.iconPath == null) {
-                            val path = saveWebsiteIcon("site_" + saved.id, bitmap)
-                            if (path != null) database.upsertWebsite(saved.copy(iconPath = path))
-                        }
+                val pageUrl = browser.url ?: tabUrls[tab] ?: return
+                if (urls.isEmpty()) return
+                SiteIdentityHelper.fetchBestBitmapForChromium(browser, pageUrl, urls) { bitmap ->
+                    if (isDestroyed || browser.isClosed() || browser.url != pageUrl || bitmap == null) return@fetchBestBitmapForChromium
+                    tab.setFavicon(bitmap)
+                    if (isActiveTab(tab)) lastFavicon = bitmap
+                    val saved = database.getWebsiteByUrl(pageUrl)
+                    if (saved != null) {
+                        // A real Chromium icon must be allowed to replace an old placeholder.
+                        val path = saveWebsiteIcon("site_" + saved.id, bitmap)
+                        if (path != null) database.upsertWebsite(saved.copy(iconPath = path))
+                    }
+                    database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
+                        val path = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
+                        val updated = shortcut.copy(iconPath = path)
+                        database.upsertShortcut(updated)
+                        if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this@MainActivity, updated) }
                     }
                 }
             }
@@ -2752,19 +2758,25 @@ open class MainActivity : AppCompatActivity() {
 
     private fun decodeLocalIdentity(info: LocalIdentity.Info?): Bitmap? {
         if (info == null) return null
-        for (file in info.iconCandidates) {
-            val bitmap = runCatching {
-                file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }
-                    ?.let { decodeIconSampled(it, 192, 192) }
-            }.getOrNull()
-            if (bitmap != null) return bitmap
-        }
-        for (data in info.dataIcons) {
-            val bitmap = runCatching { SiteIdentityHelper.decodeDataUrl(data) }.getOrNull()
+        for (candidate in info.iconCandidates) {
+            val bitmap = candidate.file?.let { file ->
+                runCatching {
+                    file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }
+                        ?.let { decodeIconSampled(it, 192, 192) }
+                }.getOrNull()
+            } ?: candidate.dataUri?.let { runCatching { SiteIdentityHelper.decodeDataUrl(it) }.getOrNull() }
             if (bitmap != null) return bitmap
         }
         return null
     }
+
+    private fun localIdentityIconUrls(url: String, info: LocalIdentity.Info?): List<String> =
+        info?.iconCandidates.orEmpty().mapNotNull { candidate ->
+            candidate.dataUri ?: candidate.file?.let { file ->
+                localSites.assetUrl(url, file)
+                    ?: if (url.startsWith("file:", true)) Uri.fromFile(file).toString() else null
+            }
+        }.distinct()
 
     private fun isCurrentPage(tab: BrowserTab, url: String): Boolean =
         !isDestroyed && isActiveTab(tab) && (tab.url ?: tabUrls[tab]) == url
@@ -2816,7 +2828,7 @@ open class MainActivity : AppCompatActivity() {
         val localInfo = readLocalIdentity(url, fallback)
         val localTitle = localInfo?.title?.takeIf { it.isNotBlank() } ?: fallback
         val localBitmap = decodeLocalIdentity(localInfo)
-        val localIconUrls = localInfo?.iconCandidates.orEmpty().mapNotNull { localSites.assetUrl(url, it) }
+        val localIconUrls = localIdentityIconUrls(url, localInfo)
         val completionDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
         val completeOnce: (String, Bitmap?) -> Unit = { title, bitmap ->
             if (completionDelivered.compareAndSet(false, true)) onComplete?.invoke(title, bitmap)
@@ -2847,85 +2859,22 @@ open class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "当前 Chromium 页面已关闭，请重新打开后再试。", Toast.LENGTH_SHORT).show()
             return
         }
-        val script = """
-            (function(){
-              var title = String(document.title || '').trim();
-              if (!title) {
-                var meta = document.querySelector('meta[name="application-name"],meta[name="apple-mobile-web-app-title"]');
-                if (meta) title = String(meta.getAttribute('content') || '').trim();
-              }
-              var icons = [];
-              function add(value) {
-                try {
-                  var url = new URL(value, document.baseURI).href;
-                  if (url && icons.indexOf(url) < 0 && icons.length < 16) icons.push(url);
-                } catch(e) {}
-              }
-              Array.prototype.slice.call(document.querySelectorAll('link[rel]')).forEach(function(node){
-                var rel = String(node.getAttribute('rel') || '').toLowerCase().split(/\s+/);
-                if (rel.some(function(value){ return value.indexOf('icon') >= 0; })) add(node.getAttribute('href') || '');
-              });
-              try {
-                if (location.origin && location.origin !== 'null') {
-                  ['/apple-touch-icon.png','/favicon-192.png','/favicon.png','/favicon.ico'].forEach(add);
-                }
-              } catch(e) {}
-              return JSON.stringify({title:title,icons:icons});
-            })();
-        """.trimIndent()
-        tab.evaluateJavascript(script) { raw ->
-            if (!isCurrentPage(tab, url) || browser.isClosed()) return@evaluateJavascript
-            val payload = runCatching {
-                val encoded = JSONArray("[" + raw.orEmpty() + "]").optString(0)
-                JSONObject(encoded)
-            }.getOrNull()
-            val title = payload?.optString("title").orEmpty().ifBlank { localTitle }
-            val icons = payload?.optJSONArray("icons")
-            val candidates = linkedSetOf<String>()
-            localIconUrls.forEach(candidates::add)
-            if (icons != null) {
-                for (i in 0 until minOf(icons.length(), 16)) {
-                    icons.optString(i).takeIf { it.isNotBlank() }?.let(candidates::add)
-                }
+        SiteIdentityHelper.requestChromiumPageMeta(browser, url) { meta ->
+            if (!isCurrentPage(tab, url) || browser.isClosed()) return@requestChromiumPageMeta
+            val title = localInfo?.title?.takeIf { it.isNotBlank() }
+                ?: meta?.bestTitle?.takeIf { it.isNotBlank() }
+                ?: localTitle
+            val candidates = (localIconUrls + meta?.iconUrls.orEmpty()).distinct().take(24)
+            SiteIdentityHelper.fetchBestBitmapForChromium(browser, url, candidates) { bitmap ->
+                if (!isCurrentPage(tab, url)) return@fetchBestBitmapForChromium
+                val resolved = bitmap ?: localBitmap
+                applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
+                Toast.makeText(
+                    this,
+                    if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-            val values = candidates.toList().take(16)
-            val dataBitmap = values.firstNotNullOfOrNull { candidate ->
-                if (candidate.startsWith("data:image/", true)) SiteIdentityHelper.decodeDataUrl(candidate) else null
-            }
-            if (dataBitmap != null) {
-                applyRefreshedIdentity(tab, url, title, dataBitmap, completeOnce)
-                Toast.makeText(this, "已重新读取名称和图标", Toast.LENGTH_LONG).show()
-                return@evaluateJavascript
-            }
-            if (values.isEmpty()) {
-                applyRefreshedIdentity(tab, url, title, localBitmap, completeOnce)
-                Toast.makeText(this, if (localBitmap != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标", Toast.LENGTH_LONG).show()
-                return@evaluateJavascript
-            }
-
-            val completed = java.util.concurrent.atomic.AtomicBoolean(false)
-            fun finish(bitmap: Bitmap?) {
-                if (!completed.compareAndSet(false, true)) return
-                runOnUiThread {
-                    if (!isCurrentPage(tab, url)) return@runOnUiThread
-                    val resolved = bitmap ?: localBitmap
-                    applyRefreshedIdentity(tab, url, title, resolved, completeOnce)
-                    Toast.makeText(
-                        this,
-                        if (resolved != null) "已重新读取名称和图标" else "已读取名称；未找到可用图标，保留原图标",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
-            values.forEach { candidate ->
-                if (candidate.startsWith("data:", true)) return@forEach
-                runCatching {
-                    browser.downloadImage(candidate, 192) { _, bitmap ->
-                        if (bitmap != null) finish(bitmap)
-                    }
-                }
-            }
-            android.os.Handler(mainLooper).postDelayed({ finish(localBitmap) }, 4500L)
         }
     }
 

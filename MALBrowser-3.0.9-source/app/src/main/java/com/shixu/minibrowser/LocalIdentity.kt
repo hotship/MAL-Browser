@@ -181,9 +181,8 @@ internal object LocalIdentity {
             }
         }.orEmpty()
 
-        val baseHref = tagMatches.firstOrNull { (_, values) ->
-            val marker = tagRegex.find(head)?.value.orEmpty()
-            marker.startsWith("<base", true) && values["href"] != null
+        val baseHref = tagMatches.firstOrNull { (tag, values) ->
+            tag.startsWith("<base", true) && values["href"] != null
         }?.second?.get("href")
         val htmlBaseDirectory = resolveBaseDirectory(root, html, baseHref, allowedHosts)
 
