@@ -110,20 +110,22 @@ internal class BrowserTab private constructor(
         this.visibility = if (visible) android.view.View.VISIBLE else android.view.View.GONE
     }
 
-    fun setBackgroundColor(color: Int) {
+    override fun setBackgroundColor(color: Int) {
+        super.setBackgroundColor(color)
         if (legacy != null) legacy.setBackgroundColor(color)
         else chromiumBrowser?.takeUnless { it.isClosed() }?.setBackgroundColor(color)
     }
 
     fun captureBitmap(callback: (Bitmap?) -> Unit) {
-        if (legacy != null) {
-            if (legacy.width <= 0 || legacy.height <= 0) {
+        val webView = legacy
+        if (webView != null) {
+            if (webView.width <= 0 || webView.height <= 0) {
                 callback(null)
                 return
             }
             val bitmap = runCatching {
-                Bitmap.createBitmap(legacy.width, legacy.height, Bitmap.Config.ARGB_8888).also {
-                    legacy.draw(android.graphics.Canvas(it))
+                Bitmap.createBitmap(webView.width, webView.height, Bitmap.Config.ARGB_8888).also {
+                    webView.draw(android.graphics.Canvas(it))
                 }
             }.getOrNull()
             callback(bitmap)
