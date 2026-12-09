@@ -2120,34 +2120,74 @@ open class MainActivity : AppCompatActivity() {
     private fun resolveVisiblePageIdentity(view: WebView, url: String) {
         SiteIdentityHelper.requestPageMeta(view, url) { meta ->
             if (isDestroyed || activeWeb.isChromium || view !== activeWeb.webView || view.url != url) return@requestPageMeta
-            val resolvedTitle = meta.bestTitle.ifBlank { SiteIdentityHelper.cleanDisplayName(lastPageTitle, url) }
-            if (resolvedTitle.isNotBlank()) {
-                lastPageTitle = resolvedTitle
-                if (Uri.parse(url).host.orEmpty().let { it.endsWith(".mal.invalid") || it.endsWith("-mal.invalid") } && meta.rawTitle.isNotBlank()) {
-                    val site = database.getWebsiteByUrl(url)
-                    val indexed = localIndex.getString(url, null)
-                    if (site != null && site.title == indexed && indexed != resolvedTitle) {
-                        val clean = resolvedTitle.take(160)
-                        database.upsertWebsite(site.copy(title = clean))
-                        localIndex.edit().putString(url, clean).apply()
-                    }
-                }
+            val localInfo = readLocalIdentity(url, meta.bestTitle)
+            val resolvedTitle = localInfo?.title?.takeIf { it.isNotBlank() }
+                ?: meta.bestTitle.ifBlank { SiteIdentityHelper.cleanDisplayName(lastPageTitle, url) }
+            if (resolvedTitle.isNotBlank()) lastPageTitle = resolvedTitle
 
+            val localSite = localSites.isLocalUrl(url) || url.startsWith("file:", true)
+            siteMetadataRepository.record(
+                url,
+                title = resolvedTitle,
+                name = localInfo?.name,
+                shortName = localInfo?.shortName,
+                startUrl = localInfo?.startUrl,
+                scope = localInfo?.scope,
+                isLocalSite = localSite,
+                metadataStatus = "metadata"
+            )
+            if (localSites.isLocalUrl(url) && meta.rawTitle.isNotBlank()) {
+                val site = database.getWebsiteByUrl(url)
+                val indexed = localIndex.getString(url, null)
+                if (site != null && site.title == indexed && indexed != resolvedTitle) {
+                    val clean = resolvedTitle.take(160)
+                    database.upsertWebsite(site.copy(title = clean))
+                    localIndex.edit().putString(url, clean).apply()
+                }
             }
 
-            // Always try the higher-quality DOM/manifest icon list. WebChromeClient
-            // can return a tiny/default favicon early, which previously prevented
-            // Netlify/PWA icons from ever replacing it.
+            val candidates = (localIdentityIconUrls(url, localInfo) + meta.iconUrls).distinct().take(24)
             SiteIdentityHelper.fetchBestBitmapForPage(
                 webView = view,
-                urls = meta.iconUrls,
+                urls = candidates,
                 referer = url
             ) { bitmap ->
-                if (!isDestroyed && !activeWeb.isChromium && view === activeWeb.webView && view.url == url && bitmap != null) {
-                    val saved = database.getWebsiteByUrl(url)
-                    if (saved != null && saved.iconPath == null) {
-                        val path = saveWebsiteIcon("site_" + saved.id, bitmap)
-                        if (path != null) database.upsertWebsite(saved.copy(iconPath = path))
+                if (isDestroyed || activeWeb.isChromium || view !== activeWeb.webView || view.url != url || bitmap == null) return@fetchBestBitmapForPage
+                val saved = database.getWebsiteByUrl(url)
+                val quality = if (!localInfo?.iconCandidates.isNullOrEmpty()) 100 else 85
+                val oldMetadata = siteMetadataRepository.get(url)
+                val canReplace = quality >= (oldMetadata?.iconQuality ?: 0)
+                val path = if (canReplace) saveWebsiteIcon(
+                    saved?.let { "site_" + it.id } ?: "identity_" + Integer.toHexString(url.hashCode()),
+                    bitmap
+                ) else null
+                val metadata = siteMetadataRepository.record(
+                    url,
+                    title = resolvedTitle,
+                    name = localInfo?.name,
+                    shortName = localInfo?.shortName,
+                    startUrl = localInfo?.startUrl,
+                    scope = localInfo?.scope,
+                    iconUrl = candidates.firstOrNull(),
+                    iconLocalPath = path,
+                    iconSource = localInfo?.iconSource?.takeIf { it != "none" } ?: "webview_dom",
+                    iconQuality = if (canReplace) quality else null,
+                    isLocalSite = localSite,
+                    metadataStatus = "icon"
+                )
+                if (saved != null) {
+                    database.upsertWebsite(saved.copy(
+                        title = if (localSites.isLocalUrl(url) && saved.title == localIndex.getString(url, null))
+                            resolvedTitle else saved.title,
+                        iconPath = metadata.iconLocalPath ?: saved.iconPath
+                    ))
+                }
+                if (path != null && metadata.iconLocalPath == path) {
+                    database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
+                        val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
+                        val updated = shortcut.copy(iconPath = shortcutPath)
+                        database.upsertShortcut(updated)
+                        if (updated.pinConfirmed) runCatching { ShortcutManagerHelper.updateShortcut(this@MainActivity, updated) }
                     }
                     val currentArea = lastFavicon?.let { it.width.toLong() * it.height.toLong() } ?: 0L
                     val newArea = bitmap.width.toLong() * bitmap.height.toLong()
