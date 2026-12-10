@@ -452,7 +452,7 @@ internal object LocalIdentity {
                 manifestStartUrl = json.optString("start_url").trim().takeIf(String::isNotBlank)
                 manifestScope = json.optString("scope").trim().takeIf(String::isNotBlank)
                 val icons = json.optJSONArray("icons")
-                val manifestDirectory = manifest.parentFile ?: root
+                val manifestDirectory = manifestFile?.parentFile ?: htmlBaseDirectory
                 if (icons != null) {
                     for (index in 0 until minOf(icons.length(), 64)) {
                         val item = icons.optJSONObject(index) ?: continue
