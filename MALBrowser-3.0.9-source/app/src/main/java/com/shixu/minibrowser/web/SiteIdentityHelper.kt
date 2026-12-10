@@ -438,7 +438,7 @@ object SiteIdentityHelper {
                 window[key] = value || '';
               }
               function normalizeImageUrl(value) {
-                if (!/^data:image\\/svg\\+xml/i.test(value)) return value;
+                if (!/^data:image\/svg\+xml/i.test(value)) return value;
                 var comma = value.indexOf(',');
                 if (comma < 0 || /;base64/i.test(value.slice(0,comma))) return value;
                 var body = value.slice(comma + 1);
@@ -583,7 +583,7 @@ object SiteIdentityHelper {
               var finished = false;
               function done(value){ if (finished) return; finished = true; window[$resultKey] = value || ''; }
               function normalizeImageUrl(value){
-                if (!/^data:image\\/svg\\+xml/i.test(value)) return value;
+                if (!/^data:image\/svg\+xml/i.test(value)) return value;
                 var comma = value.indexOf(',');
                 if (comma < 0 || /;base64/i.test(value.slice(0,comma))) return value;
                 var body = value.slice(comma + 1);
