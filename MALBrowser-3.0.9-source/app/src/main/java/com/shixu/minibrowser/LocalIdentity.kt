@@ -33,7 +33,6 @@ internal object LocalIdentity {
 
     private data class IconEntry(val candidate: IconCandidate, val key: String)
 
-    private val tagRegex = Regex("""<(?:meta|link|base)\b[^>]{0,65536}>""", RegexOption.IGNORE_CASE)
     private val attrRegex = Regex("""([\w:-]{1,64})\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
     private val titleRegex = Regex("""(?is)<title\b[^>]*>(.*?)</title\s*>""")
     private val charsetRegex = Regex("""(?i)charset\s*=\s*["']?([\w-]+)""")
@@ -54,8 +53,92 @@ internal object LocalIdentity {
             val value = listOf(
                 match.groupValues[2], match.groupValues[3], match.groupValues[4]
             ).firstOrNull { it.isNotEmpty() }.orEmpty()
-            match.groupValues[1].lowercase() to value
+            match.groupValues[1].lowercase() to decodeEntities(value)
         }
+
+    /**
+     * Finds a tag's closing > while respecting quoted attribute values.
+     * SVG data URLs commonly contain literal markup (including >) inside href.
+     */
+    private fun findTagEnd(source: String, from: Int): Int {
+        var quote: Char? = null
+        for (index in from until source.length) {
+            val character = source[index]
+            if (quote != null) {
+                if (character == quote) quote = null
+            } else {
+                when (character) {
+                    '"', '\\'' -> quote = character
+                    '>' -> return index
+                }
+            }
+        }
+        return -1
+    }
+
+    /**
+     * A small quote-aware scanner for the metadata tags needed by local identity.
+     * It skips comments and raw-text head elements so markup-looking text in
+     * scripts/styles is never mistaken for a real favicon declaration.
+     */
+    private fun collectHeadTags(head: String): List<Pair<String, Map<String, String>>> {
+        val result = ArrayList<Pair<String, Map<String, String>>>(32)
+        var cursor = 0
+        while (cursor < head.length && result.size < 512) {
+            val start = head.indexOf('<', cursor)
+            if (start < 0) break
+
+            if (head.startsWith("<!--", start)) {
+                val commentEnd = head.indexOf("-->", start + 4)
+                cursor = if (commentEnd < 0) head.length else commentEnd + 3
+                continue
+            }
+
+            var nameStart = start + 1
+            if (nameStart >= head.length) break
+            if (head[nameStart] == '!' || head[nameStart] == '?' || head[nameStart] == '/') {
+                val end = findTagEnd(head, nameStart + 1)
+                cursor = if (end < 0) head.length else end + 1
+                continue
+            }
+            while (nameStart < head.length && head[nameStart].isWhitespace()) nameStart++
+            val afterName = run {
+                var index = nameStart
+                while (index < head.length) {
+                    val character = head[index]
+                    if (character.isLetterOrDigit() || character == ':' || character == '-') index++
+                    else break
+                }
+                index
+            }
+            if (afterName == nameStart) {
+                cursor = start + 1
+                continue
+            }
+
+            val name = head.substring(nameStart, afterName).lowercase()
+            val end = findTagEnd(head, afterName)
+            if (end < 0) break
+            val rawTag = head.substring(start, end + 1)
+            if (name == "meta" || name == "link" || name == "base") {
+                result += rawTag to attrs(rawTag)
+            }
+            cursor = end + 1
+
+            // HTML treats script/style/title contents as raw or RCDATA text.
+            // Skip them to avoid interpreting embedded strings or CSS as tags.
+            if (name == "script" || name == "style" || name == "title") {
+                val closingStart = head.indexOf("</$name", cursor, ignoreCase = true)
+                if (closingStart < 0) {
+                    cursor = head.length
+                } else {
+                    val closingEnd = findTagEnd(head, closingStart + name.length + 2)
+                    cursor = if (closingEnd < 0) head.length else closingEnd + 1
+                }
+            }
+        }
+        return result
+    }
 
     private fun inside(root: File, file: File): Boolean {
         val rootPath = root.canonicalFile.path
@@ -169,7 +252,7 @@ internal object LocalIdentity {
         val document = String(bytes, charset)
         val head = document.substringBefore("</head>", document)
         val allowedHosts = localHosts(root)
-        val tagMatches = tagRegex.findAll(head).take(512).map { it.value to attrs(it.value) }.toList()
+        val tagMatches = collectHeadTags(head)
 
         val titleFromHtml = titleRegex.find(head)?.groupValues?.get(1)
             ?.replace(Regex("<[^>]+>"), "")
