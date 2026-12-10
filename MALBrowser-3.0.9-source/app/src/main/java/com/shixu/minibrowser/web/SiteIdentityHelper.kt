@@ -143,11 +143,15 @@ object SiteIdentityHelper {
 
             val manifestUrl = json.optString("manifestUrl").trim().takeIf { it.isNotBlank() } ?: return@evaluateJavascript
             val userAgent = runCatching { webView.settings.userAgentString }.getOrNull()
+            val manifestRequest = SiteManifestReader.httpAddress(manifestUrl)
+            val inline = manifestUrl.startsWith("data:", ignoreCase = true)
+            if (!inline && manifestRequest == null) return@evaluateJavascript
+            val cookie = manifestRequest?.let { request ->
+                runCatching { CookieManager.getInstance().getCookie(request.toString()) }.getOrNull()
+            }
 
             Thread {
-                val manifest = SiteManifestReader.read(manifestUrl, pageUrl, userAgent) { url ->
-                    runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
-                } ?: return@Thread
+                val manifest = SiteManifestReader.read(manifestUrl, pageUrl, userAgent) { cookie } ?: return@Thread
                 val enrichedTitle = chooseBestTitle(domCandidates + manifest.titleCandidates, pageUrl)
                 val enrichedIcons = (manifest.iconUrls + domIcons).distinct()
                 val enriched = PageMeta(enrichedTitle, domMeta.rawTitle, enrichedIcons)

@@ -116,6 +116,8 @@ open class MainActivity : AppCompatActivity() {
     private val popupOpeners = mutableMapOf<BrowserTab, PopupOpener>()
     private val pendingChromiumPopups = mutableSetOf<CefriumBrowser>()
     private val pendingWebAppLinks = mutableMapOf<BrowserTab, String>()
+    private data class ContinuingWebLink(val url: String, val startedAt: Long)
+    private val continuingWebLinks = mutableMapOf<BrowserTab, ContinuingWebLink>()
     private data class Authorization(val target: WebAuthorization.ReturnTarget, val observedAt: Long)
     private val authorizations = mutableMapOf<BrowserTab, Authorization>()
     private val externalReturns = mutableMapOf<BrowserTab, Authorization>()
@@ -134,7 +136,7 @@ open class MainActivity : AppCompatActivity() {
     private var currentCategory = "未分类"
     private var browserVisible = false
     private var mainRendererGone = false
-    private var chromiumUnavailableForSession = false
+    private var startupFailed = false
     private var lastSystemInsets = Insets.NONE
     // Keyboard inset is tracked separately so edge-to-edge WebView pages can resize above the IME.
     private var lastImeBottom = 0
@@ -253,6 +255,11 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { initializeBrowser(savedInstanceState) }.onFailure(::showStartupFailure)
+    }
+
+    private fun initializeBrowser(savedInstanceState: Bundle?) {
+        CrashDiagnostics.event(this, "启动：检查浏览器数据")
         if (!browserDataAvailable()) {
             startActivity(Intent(this, FullArchiveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             finish()
@@ -263,7 +270,15 @@ open class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         database = BrowserDatabase(this)
         iconDecodeExecutor.execute { runCatching { TemporaryCache.pruneCamera(cacheDir) } }
-        activeWeb = createBrowserTab()
+        val shortcutLaunch = intent.action == ShortcutManagerHelper.ACTION_OPEN_SHORTCUT
+        val shortcutUrl = if (shortcutLaunch) {
+            intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_ID)
+                ?.let(database::getShortcut)?.url ?: intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_URL)
+        } else null
+        val useChromium = BrowserPrefs.chromiumEngineEnabled(this) ||
+            BrowserPrefs.isChromiumMigratedUrl(this, shortcutUrl)
+        CrashDiagnostics.event(this, if (useChromium) "启动：创建 Chromium 标签" else "启动：创建 WebView 标签")
+        activeWeb = createBrowserTab(forceChromium = useChromium)
         database.addCategory("未分类")
 
         configureSystemInsets()
@@ -272,9 +287,12 @@ open class MainActivity : AppCompatActivity() {
         configureBackHandling()
         requestNotificationPermissionOnce()
 
-        if (BrowserPrefs.keepAlive(this)) startKeepAliveService()
-
-        val launchState = savedInstanceState ?: if (this !is ShortcutActivity) takeArchiveSession() else null
+        val lastCrash = if (intent.action == Intent.ACTION_MAIN && this !is ShortcutActivity) {
+            CrashDiagnostics.unhandledCrashTime(this)
+        } else null
+        val launchState = if (lastCrash == null) {
+            savedInstanceState ?: if (this !is ShortcutActivity) takeArchiveSession() else null
+        } else null
         val restoredUrl = launchState?.getString(STATE_CURRENT_URL)?.takeIf(UrlTools::isHttpOrHttps)
         val wasBrowserVisible = launchState?.getBoolean("browser_visible", false) == true
         val session = launchState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
@@ -303,24 +321,57 @@ open class MainActivity : AppCompatActivity() {
         } else if (launchState != null && !wasBrowserVisible) {
             shortcutMode = false
             showHome()
+        } else if (lastCrash != null) {
+            showHome()
+            CrashDiagnostics.event(this, "进程异常退出后已进入首页")
         } else {
             handleLaunchIntent(intent, initialLaunch = true)
         }
 
-        when (savedInstanceState?.getString("mal_screen")) {
-            "tabs" -> showTabs()
-            "add" -> addPanel(savedInstanceState.getBoolean("mal_add_from_tabs"))
+        if (lastCrash == null) {
+            when (savedInstanceState?.getString("mal_screen")) {
+                "tabs" -> showTabs()
+                "add" -> addPanel(savedInstanceState.getBoolean("mal_add_from_tabs"))
+            }
+            pages.restoreInput(savedInstanceState?.getString("mal_input"))
         }
-        pages.restoreInput(savedInstanceState?.getString("mal_input"))
 
-        if (intent.action != ShortcutManagerHelper.ACTION_OPEN_SHORTCUT) {
-            binding.root.post { syncPinnedShortcutConfirmations() }
+        if (lastCrash != null) CrashDiagnostics.acknowledgeLaunchCrash(this, lastCrash)
+        CrashDiagnostics.event(this, "启动：界面就绪")
+        if (!shortcutLaunch) {
+            binding.root.post { if (!isDestroyed && !startupFailed) syncPinnedShortcutConfirmations() }
         }
+    }
+
+    private fun showStartupFailure(error: Throwable) {
+        startupFailed = true
+        CrashDiagnostics.record(this, Thread.currentThread(), error)
+        CrashDiagnostics.event(this, "启动失败：" + error.javaClass.simpleName)
+        android.util.Log.e("MALStartup", "Browser launch failed", error)
+        edgeHandler.removeCallbacksAndMessages(null)
+        val ui = MalUi(this)
+        val body = ui.column().apply {
+            val padding = ui.dp(24)
+            setPadding(padding, padding, padding, padding)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val retry = ui.action("重试启动").apply { setOnClickListener { recreate() } }
+        val diagnostics = ui.action("查看崩溃诊断").apply { setOnClickListener { CrashDiagnostics.show(this@MainActivity) } }
+        ui.append(body, ui.label("MAL 启动失败", 22, true))
+        ui.append(body, ui.label("启动时遇到了错误。可以查看诊断日志或重试。", 14), 12)
+        ui.append(body, retry, 20)
+        ui.append(body, diagnostics, 8)
+        WindowCompat.setDecorFitsSystemWindows(window, true)
+        WindowCompat.getInsetsController(window, window.decorView).show(WindowInsetsCompat.Type.systemBars())
+        setContentView(body)
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { finish() }
+        })
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (!::binding.isInitialized) return
+        if (startupFailed || !::activeWeb.isInitialized) return
         if (handleIncomingBrowserLink(intent)) return
         setIntent(intent)
         if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
@@ -332,26 +383,29 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (!::binding.isInitialized) return
+        if (startupFailed || !::activeWeb.isInitialized) return
         if (!mainRendererGone) runCatching { activeWeb.onResume() }
         syncChromiumPageVisibility()
-        if (BrowserPrefs.keepAlive(this)) {
+        if (!activeWeb.isChromium && BrowserPrefs.keepAlive(this)) {
             runCatching { startService(Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_PAUSE_WEB)) }
         }
     }
 
     override fun onResume() {
         super.onResume()
-        if (!::binding.isInitialized) return
-        if (!mainRendererGone) applyUserAgentSetting()
-        cefriumBridges.forEach { (tab, bridge) ->
-            tab.chromiumBrowser?.takeUnless { it.isClosed() }?.let(bridge::refreshNotificationState)
-        }
-        if (!browserVisible) {
-            syncPinnedShortcutConfirmations(refresh = false)
-            refreshHome()
-        }
-        applySystemUiMode()
+        if (startupFailed || !::activeWeb.isInitialized) return
+        val resumed = runCatching {
+            if (!mainRendererGone) applyUserAgentSetting()
+            cefriumBridges.forEach { (tab, bridge) ->
+                tab.chromiumBrowser?.takeUnless { it.isClosed() }?.let(bridge::refreshNotificationState)
+            }
+            if (!browserVisible) {
+                syncPinnedShortcutConfirmations(refresh = false)
+                refreshHome()
+            }
+            applySystemUiMode()
+        }.onFailure(::showStartupFailure)
+        if (resumed.isFailure) return
         BackupScheduler.rescheduleAll(this)
         BackupManager.maybeRunAutomaticBackups(this)
         UpdateManager.resumePendingWork(this)
@@ -367,7 +421,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
-        if (!::binding.isInitialized) {
+        if (startupFailed || !::activeWeb.isInitialized) {
             super.onSaveInstanceState(outState)
             return
         }
@@ -386,13 +440,15 @@ open class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        if (!::binding.isInitialized) {
+        if (startupFailed || !::activeWeb.isInitialized) {
             super.onStop()
             return
         }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
         syncChromiumPageVisibility(activityVisible = false)
-        sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
+        if (tabs.any { !it.isChromium }) {
+            sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
+        }
         if (!(application as MinimalBrowserApp).closingForArchive &&
             !activeWeb.isChromium && BrowserPrefs.keepAlive(this) &&
             activeWeb !in popupOpeners && activeWeb !in externalReturns && authorizationFor(activeWeb) == null &&
@@ -415,15 +471,15 @@ open class MainActivity : AppCompatActivity() {
         binding.root.viewTreeObserver.removeOnDrawListener(edgeDraw)
         edgeHandler.removeCallbacksAndMessages(null)
         cancelWebFileChooser()
-        pendingWebPermissionRequest?.deny()
+        runCatching { pendingWebPermissionRequest?.deny() }
         pendingWebPermissionRequest = null
         denyPendingCefriumPermission()
-        pages.clear()
+        runCatching { pages.clear() }
         probes.toList().forEach { probe -> runCatching { probe.stopLoading(); probe.destroy() } }
         probes.clear()
         pendingLocalImports.toList().forEach(::discardImport)
-        bridges.values.forEach { it.close() }
-        cefriumBridges.values.forEach { it.close() }
+        bridges.values.forEach { runCatching { it.close() } }
+        cefriumBridges.values.forEach { runCatching { it.close() } }
         bridges.clear()
         cefriumBridges.clear()
         pendingCookieWrite?.cancel(false)
@@ -452,15 +508,16 @@ open class MainActivity : AppCompatActivity() {
         pendingChromiumPopups.clear()
         pendingPopups.forEach { popup -> runCatching { if (!popup.isClosed()) popup.close() } }
         pendingWebAppLinks.clear()
+        continuingWebLinks.clear()
         popupOpeners.clear()
         authorizations.clear()
         externalReturns.clear()
-        database.close()
+        if (::database.isInitialized) runCatching { database.close() }
         super.onDestroy()
     }
 
     internal fun saveArchiveSession() {
-        if (!::binding.isInitialized) return
+        if (startupFailed || !::activeWeb.isInitialized) return
         val restorable = tabs.mapNotNull { page ->
             tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it }
         }
@@ -488,7 +545,7 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) pages.trimPreviews()
+        if (::binding.isInitialized && level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) pages.trimPreviews()
         when {
             level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> iconCache.evictAll()
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> iconCache.trimToSize((iconCache.maxSize() / 2).coerceAtLeast(1024))
@@ -581,7 +638,7 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && (shortcutMode || fullscreen)) applySystemUiMode()
+        if (!startupFailed && hasFocus && (shortcutMode || fullscreen)) applySystemUiMode()
     }
 
     private fun configureBrowserUi() {
@@ -631,51 +688,20 @@ open class MainActivity : AppCompatActivity() {
         forceChromium: Boolean = false
     ): BrowserTab {
         require(!(forceLegacy && forceChromium)) { "不能同时强制选择 WebView 和 Chromium。" }
-        val useChromium = forceChromium ||
-            (!forceLegacy && !chromiumUnavailableForSession && BrowserPrefs.chromiumEngineEnabled(this))
-
-        var tab = if (useChromium) {
-            runCatching { BrowserTab.chromium(this) }.getOrElse { error ->
-                chromiumUnavailableForSession = true
-                val detail = chromiumFailureText(error)
-                android.util.Log.e("MALChromium", "Chromium browser creation failed", error)
-                if (forceChromium) {
-                    throw IllegalStateException("内置 Chromium 初始化失败：$detail", error)
-                }
-                showChromiumFallbackNotice("创建 Chromium 浏览器", error)
-                BrowserTab(this, WebView(this))
-            }
-        } else {
-            BrowserTab(this, WebView(this))
-        }
-
-        tabs.add(tab)
-        binding.tabHost.addView(tab)
-        tab.setPageVisible(false)
-
-        val configurationFailure = runCatching { configureBrowserTab(tab) }.exceptionOrNull()
-        if (configurationFailure != null) {
-            val failedTab = tab
-            runCatching { bridges.remove(failedTab)?.close() }
-            runCatching { cefriumBridges.remove(failedTab)?.close() }
-            tabs.remove(failedTab)
-            binding.tabHost.removeView(failedTab)
-            runCatching { failedTab.destroy() }
-            if (!failedTab.isChromium) throw configurationFailure
-            chromiumUnavailableForSession = true
-
-            val detail = chromiumFailureText(configurationFailure)
-            android.util.Log.e("MALChromium", "Chromium browser configuration failed", configurationFailure)
-            if (forceChromium) {
-                throw IllegalStateException("内置 Chromium 配置失败：$detail", configurationFailure)
-            }
-
-            showChromiumFallbackNotice("配置 Chromium 浏览器", configurationFailure)
-            tab = BrowserTab(this, WebView(this))
+        val useChromium = forceChromium || (!forceLegacy && BrowserPrefs.chromiumEngineEnabled(this))
+        val tab = if (useChromium) BrowserTab.chromium(this) else BrowserTab(this, WebView(this))
+        try {
             tabs.add(tab)
             binding.tabHost.addView(tab)
             tab.setPageVisible(false)
             configureBrowserTab(tab)
+        } catch (error: Throwable) {
+            runCatching { bridges.remove(tab)?.close() }
+            runCatching { cefriumBridges.remove(tab)?.close() }
+            tabs.remove(tab)
+            runCatching { binding.tabHost.removeView(tab) }
+            runCatching { tab.destroy() }
+            throw error
         }
         return tab
     }
@@ -759,13 +785,14 @@ open class MainActivity : AppCompatActivity() {
         return messages.joinToString("；").ifBlank { error.javaClass.simpleName }
     }
 
-    private fun showChromiumFallbackNotice(stage: String, error: Throwable) {
+    private fun showTabCreationFailure(stage: String, error: Throwable) {
+        CrashDiagnostics.record(this, Thread.currentThread(), error)
         val diagnostic = buildString {
             append("阶段：").append(stage).append("\n\n")
             append("原因：").append(chromiumFailureText(error)).append("\n\n")
             append(android.util.Log.getStackTraceString(error))
         }
-        android.util.Log.e("MALChromium", "Chromium fallback: " + stage, error)
+        android.util.Log.e("MALStartup", "Tab creation failed: " + stage, error)
         val body = TextView(this).apply {
             text = diagnostic
             textSize = 13f
@@ -777,7 +804,7 @@ open class MainActivity : AppCompatActivity() {
             layoutParams = ViewGroup.LayoutParams(-1, dp(320))
         }
         androidx.appcompat.app.AlertDialog.Builder(this)
-            .setTitle("Chromium 已回退 WebView")
+            .setTitle("网页标签打开失败")
             .setView(scroll)
             .setPositiveButton("知道了", null)
             .setNeutralButton("复制诊断信息") { _, _ ->
@@ -861,7 +888,7 @@ open class MainActivity : AppCompatActivity() {
         cefriumBridges[tab] = bridge
         bridge.install(browser)
         browser.setMediaPlaybackRequiresUserGesture(true)
-        browser.setUserAgentOverride(buildUserAgent().takeIf { BrowserPrefs.desktopMode(this) })
+        if (BrowserPrefs.desktopMode(this)) browser.setUserAgentOverride(buildUserAgent())
         browser.setNavigationClient(object : CefriumNavigationClient {
             override fun onBeforeNavigate(
                 browser: CefriumBrowser,
@@ -1124,7 +1151,7 @@ open class MainActivity : AppCompatActivity() {
                     browser.evaluateJavaScript("navigator.userAgent") { rawUserAgent ->
                         val userAgent = runCatching {
                             org.json.JSONTokener(rawUserAgent.orEmpty()).nextValue() as? String
-                        }.getOrNull() ?: buildUserAgent().takeIf { BrowserPrefs.desktopMode(this@MainActivity) }
+                        }.getOrNull() ?: if (BrowserPrefs.desktopMode(this@MainActivity)) buildUserAgent() else null
                         runCatching {
                             browser.profile.cookieManager.getCookie(url) { cookie ->
                                 if (browser.isClosed()) {
@@ -2723,6 +2750,7 @@ open class MainActivity : AppCompatActivity() {
         authorizations.remove(tab)
         externalReturns.remove(tab)
         pendingWebAppLinks.remove(tab)
+        continuingWebLinks.remove(tab)
         val opener = popupOpeners.remove(tab)
         popupOpeners.entries.removeAll { it.value.tab === tab }
         return opener
@@ -2794,6 +2822,10 @@ open class MainActivity : AppCompatActivity() {
         if (isWeb) {
             if (!mainFrame) return false
             observeAuthorization(tab, url)
+            val continuation = continuingWebLinks.remove(tab)
+            if (continuation?.url == url &&
+                android.os.SystemClock.elapsedRealtime() - continuation.startedAt < 5_000L
+            ) return false
             if (!method.equals("GET", true) || !isActiveTab(tab) || !browserVisible ||
                 !url.startsWith("https:", true) || localSites.isLocalUrl(url) || WebAuthorization.isOAuthResponse(url)
             ) return false
@@ -2851,7 +2883,12 @@ open class MainActivity : AppCompatActivity() {
             CrashDiagnostics.event(this, "处理网页应用链接")
             if (!tryOpenWebAppLink(url, preferredPackage, tab, auth)) {
                 CrashDiagnostics.event(this, "网页链接继续在原标签加载")
-                tab.loadUrl(url)
+                continuingWebLinks[tab] = ContinuingWebLink(url, android.os.SystemClock.elapsedRealtime())
+                runCatching { tab.loadUrl(url) }.onFailure { error ->
+                    continuingWebLinks.remove(tab)
+                    CrashDiagnostics.record(this, Thread.currentThread(), error)
+                    showNavigationError(tab, url, "网页链接无法打开，可重试。")
+                }
             }
         }
         return true
@@ -2927,7 +2964,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun applyUserAgentSetting() {
-        activeWeb.setUserAgentOverride(buildUserAgent().takeIf { BrowserPrefs.desktopMode(this) })
+        activeWeb.setUserAgentOverride(if (BrowserPrefs.desktopMode(this)) buildUserAgent() else null)
     }
 
     private fun buildUserAgent(): String = WebViewCompatibility.buildBrowserLikeUserAgent(this)
@@ -2941,10 +2978,6 @@ open class MainActivity : AppCompatActivity() {
             BrowserPrefs.setNotificationPermissionAsked(this, true)
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-    }
-
-    private fun startKeepAliveService() {
-        runCatching { ContextCompat.startForegroundService(this, Intent(this, KeepAliveService::class.java)) }
     }
 
     private fun notifyKeepAliveUrl(url: String) {
@@ -2964,7 +2997,10 @@ open class MainActivity : AppCompatActivity() {
         pages.clear()
         val page = if (!mainRendererGone && tabs.size == 1 && activeWeb in tabs &&
             activeWeb.url == null && activeWeb !in tabUrls
-        ) activeWeb else createBrowserTab()
+        ) activeWeb else runCatching { createBrowserTab() }.getOrElse { error ->
+            showTabCreationFailure("新建标签", error)
+            return
+        }
         tabUrls[page] = url
         selectTab(page)
         page.loadUrl(url)
@@ -3000,12 +3036,15 @@ open class MainActivity : AppCompatActivity() {
     private fun closeTab(page: BrowserTab, browserAlreadyClosing: Boolean) {
         val index = tabs.indexOf(page)
         if (index < 0) return
+        if (tabs.size == 1) {
+            runCatching { createBrowserTab() }.getOrElse { error ->
+                showTabCreationFailure("关闭最后一个标签", error)
+                return
+            }
+        }
         val opener = removePopupState(page)
         if (fileChooserPage === page) cancelWebFileChooser()
         denyPendingCefriumPermission(page)
-        if (tabs.size == 1) {
-            createBrowserTab()
-        }
         tabs.remove(page)
         if (activeWeb === page) {
             if (opener != null && opener.tab in tabs) returnToPopupOpener(opener)

@@ -22,23 +22,50 @@ internal object CrashDiagnostics {
         val app = context.applicationContext
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            runCatching {
-                val report = buildString {
-                    appendLine(Date().toString())
-                    appendLine("线程 " + thread.name)
-                    generateSequence(error) { it.cause }.take(4).forEach { cause ->
-                        appendLine(cause.javaClass.name)
-                        cause.stackTrace.take(28).forEach { frame -> appendLine("  at $frame") }
-                    }
-                }
-                File(app.noBackupFilesDir, "mal-last-crash.txt").writeText(report)
-            }
+            record(app, thread, error)
             if (previous != null) previous.uncaughtException(thread, error)
             else {
                 Process.killProcess(Process.myPid())
                 exitProcess(1)
             }
         }
+    }
+
+    fun record(context: Context, thread: Thread, error: Throwable) {
+        runCatching {
+            val report = buildString {
+                appendLine(Date().toString())
+                appendLine("线程 " + thread.name)
+                generateSequence(error) { it.cause }.take(4).forEach { cause ->
+                    appendLine(cause.javaClass.name)
+                    cause.stackTrace.take(28).forEach { frame -> appendLine("  at $frame") }
+                }
+            }
+            File(context.noBackupFilesDir, "mal-last-crash.txt").writeText(report)
+        }
+    }
+
+    fun unhandledCrashTime(context: Context): Long? = runCatching {
+        val lastJavaCrash = File(context.noBackupFilesDir, "mal-last-crash.txt").lastModified()
+        val lastSystemCrash = if (Build.VERSION.SDK_INT >= 30) {
+            context.getSystemService(ActivityManager::class.java)
+                ?.getHistoricalProcessExitReasons(context.packageName, 0, 12).orEmpty()
+                .filter { exit ->
+                    exit.processName == context.packageName && when (exit.reason) {
+                        ApplicationExitInfo.REASON_CRASH, ApplicationExitInfo.REASON_CRASH_NATIVE,
+                        ApplicationExitInfo.REASON_ANR -> true
+                        ApplicationExitInfo.REASON_SIGNALED -> exit.status in setOf(4, 6, 7, 8, 11)
+                        else -> false
+                    }
+                }.maxOfOrNull { it.timestamp } ?: 0L
+        } else 0L
+        val acknowledged = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("last_launch_crash", 0L)
+        maxOf(lastJavaCrash, lastSystemCrash).takeIf { it > acknowledged }
+    }.getOrNull()
+
+    fun acknowledgeLaunchCrash(context: Context, timestamp: Long) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putLong("last_launch_crash", timestamp).apply()
     }
 
     @Synchronized

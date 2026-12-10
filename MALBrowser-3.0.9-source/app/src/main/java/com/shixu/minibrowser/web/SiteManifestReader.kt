@@ -19,13 +19,8 @@ internal object SiteManifestReader {
             val inline = LocalIdentity.decodeDataUriManifest(manifestUrl) ?: return null
             inline to pageUrl
         } else {
-            val remote = URI(manifestUrl)
-            val host = remote.host?.lowercase() ?: return null
-            if ((!remote.scheme.equals("http", true) && !remote.scheme.equals("https", true)) ||
-                remote.userInfo != null || remote.port !in -1..65535 ||
-                host.endsWith(".mal.invalid") || host.endsWith("-mal.invalid")
-            ) return null
-            download(remote.toURL(), userAgent, cookiesFor(manifestUrl), pageUrl) ?: return null
+            val remote = httpAddress(manifestUrl) ?: return null
+            download(remote, userAgent, cookiesFor(manifestUrl), pageUrl) ?: return null
         }
 
         val (text, baseUrl) = document
@@ -45,6 +40,16 @@ internal object SiteManifestReader {
             }
         }
         Metadata(titles, icons.sortedByDescending { it.first }.map { it.second }.distinct())
+    }.getOrNull()
+
+    fun httpAddress(address: String): URL? = runCatching {
+        val uri = URI(address)
+        val host = uri.host?.lowercase() ?: return null
+        if ((!uri.scheme.equals("http", true) && !uri.scheme.equals("https", true)) ||
+            uri.userInfo != null || uri.port !in -1..65535 ||
+            host.endsWith(".mal.invalid") || host.endsWith("-mal.invalid")
+        ) return null
+        uri.toURL()
     }.getOrNull()
 
     private fun download(url: URL, userAgent: String?, cookie: String?, referer: String): Pair<String, String>? {
