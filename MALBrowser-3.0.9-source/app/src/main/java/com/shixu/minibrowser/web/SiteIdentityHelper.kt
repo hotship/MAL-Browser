@@ -352,31 +352,10 @@ object SiteIdentityHelper {
                 isLocalPageAsset(candidate) ||
                 (isSvgCandidate(candidate) && !isRemoteHttpUrl(candidate))
         }
-        val nativeRemoteCandidates = candidates.filter {
-            isRemoteHttpUrl(it) && !isSvgCandidate(it)
-        }
 
         fun finishAfterImageLoaders() {
             if (browser.isClosed() || browser.url != pageUrl) {
                 finish(null, terminal = true)
-                return
-            }
-            if (nativeRemoteCandidates.isNotEmpty()) {
-                fetchBestBitmapAsync(
-                    nativeRemoteCandidates,
-                    userAgent = null,
-                    referer = pageUrl
-                ) { bitmap ->
-                    if (bitmap != null) {
-                        finish(bitmap)
-                    } else if (chromiumRasterCandidates.isNotEmpty()) {
-                        rasterizeChromiumCandidates(browser, pageUrl, chromiumRasterCandidates) {
-                            finish(it, terminal = true)
-                        }
-                    } else {
-                        finish(null, terminal = true)
-                    }
-                }
             } else if (chromiumRasterCandidates.isNotEmpty()) {
                 rasterizeChromiumCandidates(browser, pageUrl, chromiumRasterCandidates) {
                     finish(it, terminal = true)
@@ -420,6 +399,16 @@ object SiteIdentityHelper {
                     return
                 }
             }
+
+            // Remote raster icons are fetched natively with the page referer/cookies.
+            // This avoids relying on CEF's image-download callback for cross-origin CDNs.
+            if (isRemoteHttpUrl(candidate) && !isSvgCandidate(candidate)) {
+                fetchBestBitmapAsync(listOf(candidate), userAgent = null, referer = pageUrl) { bitmap ->
+                    if (bitmap != null) finish(bitmap) else tryNext()
+                }
+                return
+            }
+
             runCatching {
                 browser.downloadImage(candidate, 192) { _, bitmap ->
                     if (bitmap != null) finish(bitmap) else tryNext()
