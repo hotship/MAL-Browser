@@ -18,7 +18,6 @@ import com.cefrium.CefriumBrowser
 import com.caverock.androidsvg.SVG
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,11 +37,6 @@ object SiteIdentityHelper {
         val iconUrl: String?
             get() = iconUrls.firstOrNull()
     }
-
-    private data class ManifestMeta(
-        val titleCandidates: List<String>,
-        val iconUrls: List<String>
-    )
 
     /**
      * Read identity data from the loaded DOM, then (when present) enrich it from
@@ -148,12 +142,12 @@ object SiteIdentityHelper {
             onResult(domMeta)
 
             val manifestUrl = json.optString("manifestUrl").trim().takeIf { it.isNotBlank() } ?: return@evaluateJavascript
-            if (Uri.parse(manifestUrl).host.orEmpty().let { it.endsWith(".mal.invalid") || it.endsWith("-mal.invalid") }) return@evaluateJavascript
-            val userAgent = runCatching { webView.settings.userAgentString }.getOrNull().orEmpty()
-            val cookie = runCatching { CookieManager.getInstance().getCookie(manifestUrl) }.getOrNull()
+            val userAgent = runCatching { webView.settings.userAgentString }.getOrNull()
 
             Thread {
-                val manifest = fetchManifest(manifestUrl, userAgent, cookie, pageUrl) ?: return@Thread
+                val manifest = SiteManifestReader.read(manifestUrl, pageUrl, userAgent) { url ->
+                    runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                } ?: return@Thread
                 val enrichedTitle = chooseBestTitle(domCandidates + manifest.titleCandidates, pageUrl)
                 val enrichedIcons = (manifest.iconUrls + domIcons).distinct()
                 val enriched = PageMeta(enrichedTitle, domMeta.rawTitle, enrichedIcons)
@@ -789,38 +783,6 @@ object SiteIdentityHelper {
         return normalized in generic || normalized == host || normalized == "www.$host"
     }
 
-    private fun fetchManifest(manifestUrl: String, userAgent: String?, cookie: String?, referer: String?): ManifestMeta? {
-        val text = httpGetText(manifestUrl, userAgent, cookie, referer) ?: return null
-        val json = runCatching { JSONObject(text) }.getOrNull() ?: return null
-        val titles = listOf(json.optString("short_name"), json.optString("name")).filter { it.isNotBlank() }
-
-        val icons = mutableListOf<Pair<Int, String>>()
-        val array = json.optJSONArray("icons")
-        if (array != null) {
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-                val src = item.optString("src").trim()
-                if (src.isBlank()) continue
-                val resolved = resolveUrl(manifestUrl, src) ?: continue
-                val score = iconSizeScore(item.optString("sizes")) +
-                    if (item.optString("purpose").contains("maskable", ignoreCase = true)) 500 else 0
-                icons += score to resolved
-            }
-        }
-        return ManifestMeta(
-            titleCandidates = titles,
-            iconUrls = icons.sortedByDescending { it.first }.map { it.second }.distinct()
-        )
-    }
-
-    private fun iconSizeScore(sizes: String): Int {
-        var best = 0
-        Regex("(\\d+)x(\\d+)", RegexOption.IGNORE_CASE).findAll(sizes).forEach { match ->
-            best = maxOf(best, match.groupValues[1].toIntOrNull() ?: 0, match.groupValues[2].toIntOrNull() ?: 0)
-        }
-        return best
-    }
-
     private fun defaultIconCandidates(pageUrl: String): List<String> {
         val uri = runCatching { Uri.parse(pageUrl) }.getOrNull() ?: return emptyList()
         val scheme = uri.scheme ?: return emptyList()
@@ -970,28 +932,6 @@ object SiteIdentityHelper {
         } ?: return null
         return if (header.contains("image/svg")) rasterizeSvg(bytes) else SmallImage.decode(bytes)
     }
-
-    private fun httpGetText(url: String, userAgent: String?, cookie: String?, referer: String?): String? {
-        val connection = (URL(url).openConnection() as HttpURLConnection).apply {
-            instanceFollowRedirects = true
-            connectTimeout = 2500
-            readTimeout = 3500
-            setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: "Mozilla/5.0")
-            setRequestProperty("Accept", "application/manifest+json,application/json,text/plain,*/*;q=0.5")
-            if (!cookie.isNullOrBlank()) setRequestProperty("Cookie", cookie)
-            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-        }
-        connection.connect()
-        if (connection.responseCode !in 200..299) {
-            connection.disconnect()
-            return null
-        }
-        return try {
-            connection.inputStream.use { SmallImage.limited(it, 256 * 1024)?.toString(Charsets.UTF_8) }
-        } finally { connection.disconnect() }
-    }
-
-    private fun resolveUrl(base: String, relative: String): String? = runCatching { URL(URL(base), relative).toString() }.getOrNull()
 
     private fun JSONArray?.toStringList(): List<String> {
         if (this == null) return emptyList()

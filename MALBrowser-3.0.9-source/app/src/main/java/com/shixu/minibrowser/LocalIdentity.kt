@@ -242,7 +242,7 @@ internal object LocalIdentity {
         }
     }.getOrNull()
 
-    private fun decodeDataUriManifest(value: String): String? {
+    internal fun decodeDataUriManifest(value: String): String? {
         if (value.length > 512 * 1024) return null
         val comma = value.indexOf(',')
         if (comma <= 0) return null
