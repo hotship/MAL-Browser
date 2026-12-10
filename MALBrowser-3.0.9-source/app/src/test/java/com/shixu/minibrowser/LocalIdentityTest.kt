@@ -91,6 +91,42 @@ class LocalIdentityTest {
         assertTrue(info.iconCandidates.isEmpty())
     }
 
+    @Test
+    fun readsInlineSvgDataUriWhenSvgMarkupContainsGreaterThanSigns() {
+        // Regression fixture copied from the EVEChat.html upload: the SVG is raw
+        // inside a quoted data URI, so its own > characters must not terminate <link>.
+        val dataUri = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💬</text></svg>"
+        val html = write("index.html", """
+            <!doctype html>
+            <html><head>
+              <title>EVE Chat</title>
+              <script>const fake = '<link rel="icon" href="script-fake.png">';</script>
+              <!-- <link rel="icon" href="comment-fake.png"> -->
+              <link rel="icon" href="$dataUri">
+              <link rel="shortcut icon" href="$dataUri">
+            </head><body></body></html>
+        """.trimIndent())
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals("EVE Chat", info.title)
+        assertEquals(1, info.iconCandidates.size)
+        assertEquals(dataUri, info.iconCandidates.single().dataUri)
+        assertEquals("html_shortcut_icon", info.iconCandidates.single().source)
+    }
+
+    @Test
+    fun preservesPercentEncodedInlineSvgDataUri() {
+        val dataUri = "data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ctext%3E%E8%81%8A%E5%A4%A9%3C%2Ftext%3E%3C%2Fsvg%3E"
+        val html = write("encoded/index.html", """
+            <html><head><link rel="icon" href="$dataUri"></head></html>
+        """.trimIndent())
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals(dataUri, info.iconCandidates.single().dataUri)
+    }
+
     private fun write(path: String, value: String): File {
         val file = File(root, path)
         file.parentFile?.mkdirs()
