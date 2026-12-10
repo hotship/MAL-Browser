@@ -58,6 +58,20 @@ class MinimalBrowserApp : Application() {
         return true
     }
 
+    fun routeExternalBrowserReturn(receiver: MainActivity, url: String): Boolean {
+        val owners = (activities.filterIsInstance<MainActivity>() + receiver).distinct()
+            .filter { !it.isFinishing && !it.isDestroyed && it.isAwaitingBrowserReturn(url) }
+        val owner = owners.singleOrNull() ?: return false
+        if (owner === receiver) return receiver.completeExternalBrowserReturn(url)
+        return runCatching {
+            receiver.startActivity(Intent(receiver, owner.javaClass).apply {
+                action = Intent.ACTION_VIEW
+                data = android.net.Uri.parse(url)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            })
+        }.isSuccess
+    }
+
     fun closeTabsForRemovedSites(matches: (String) -> Boolean) {
         activities.filterIsInstance<MainActivity>().forEach { it.closeTabsForRemovedSites(matches) }
     }

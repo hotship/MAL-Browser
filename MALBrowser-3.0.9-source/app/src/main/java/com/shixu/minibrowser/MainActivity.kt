@@ -32,7 +32,6 @@ import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -81,6 +80,8 @@ import com.cefrium.CefriumRendererTerminationStatus
 import com.shixu.minibrowser.web.CefriumNativeWebBridge
 import com.shixu.minibrowser.web.NativeWebBridge
 import com.shixu.minibrowser.web.SiteIdentityHelper
+import com.shixu.minibrowser.web.ExternalAppLink
+import com.shixu.minibrowser.web.WebAuthorization
 import com.shixu.minibrowser.web.UrlTools
 import com.shixu.minibrowser.web.WebViewCompatibility
 import org.json.JSONArray
@@ -111,6 +112,13 @@ open class MainActivity : AppCompatActivity() {
     private val deferredLoads = mutableSetOf<BrowserTab>()
     private var gridGeneration = 0
     private val tabUrls = mutableMapOf<BrowserTab, String>()
+    private data class PopupOpener(val tab: BrowserTab, val shortcut: Boolean, val immersive: Boolean)
+    private val popupOpeners = mutableMapOf<BrowserTab, PopupOpener>()
+    private data class Authorization(val target: WebAuthorization.ReturnTarget, val observedAt: Long)
+    private val authorizations = mutableMapOf<BrowserTab, Authorization>()
+    private val externalReturns = mutableMapOf<BrowserTab, Authorization>()
+    private var externalAppOpenedAt: Long? = null
+    private var externalAppPrompt = false
     private val chromiumMetadataRequestedUrls = mutableMapOf<BrowserTab, String>()
     private val pendingLocalStorageOrigins = mutableSetOf<String>()
 
@@ -311,6 +319,7 @@ open class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         if (!::binding.isInitialized) return
+        if (handleIncomingBrowserLink(intent)) return
         setIntent(intent)
         if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
             startActivity(Intent(this, SiteMigrationActivity::class.java))
@@ -322,7 +331,7 @@ open class MainActivity : AppCompatActivity() {
     override fun onStart() {
         super.onStart()
         if (!::binding.isInitialized) return
-        if (!mainRendererGone) activeWeb.onResume()
+        if (!mainRendererGone) runCatching { activeWeb.onResume() }
         syncChromiumPageVisibility()
         if (BrowserPrefs.keepAlive(this)) {
             runCatching { startService(Intent(this, KeepAliveService::class.java).setAction(KeepAliveService.ACTION_PAUSE_WEB)) }
@@ -361,11 +370,11 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         if (!mainRendererGone) {
-            activeWeb.url?.takeIf(UrlTools::isHttpOrHttps)?.let { outState.putString(STATE_CURRENT_URL, it) }
+            activeWeb.url?.takeIf { shouldStorePageUrl(activeWeb, it) }?.let { outState.putString(STATE_CURRENT_URL, it) }
         }
         outState.putString("local_export_id", exportId)
         pages.saveState(outState)
-        val restorable = tabs.mapNotNull { page -> tabUrls[page]?.takeIf(UrlTools::isHttpOrHttps)?.let { page to it } }
+        val restorable = tabs.mapNotNull { page -> tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it } }
         outState.putStringArrayList("tab_urls", ArrayList(restorable.map { it.second }))
         outState.putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
         outState.putBoolean("immersive", fullscreen)
@@ -383,7 +392,9 @@ open class MainActivity : AppCompatActivity() {
         syncChromiumPageVisibility(activityVisible = false)
         sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
         if (!(application as MinimalBrowserApp).closingForArchive &&
-            !activeWeb.isChromium && BrowserPrefs.keepAlive(this)
+            !activeWeb.isChromium && BrowserPrefs.keepAlive(this) &&
+            activeWeb !in popupOpeners && activeWeb !in externalReturns && authorizationFor(activeWeb) == null &&
+            externalAppOpenedAt?.let { android.os.SystemClock.elapsedRealtime() - it < 5_000L } != true
         ) {
             val url = if (!mainRendererGone) activeWeb.url?.takeIf(UrlTools::isHttpOrHttps) ?: database.getLastUrl() else database.getLastUrl()
             val intent = Intent(this, KeepAliveService::class.java)
@@ -433,6 +444,9 @@ open class MainActivity : AppCompatActivity() {
             }
         }
         tabs.clear()
+        popupOpeners.clear()
+        authorizations.clear()
+        externalReturns.clear()
         database.close()
         super.onDestroy()
     }
@@ -440,7 +454,7 @@ open class MainActivity : AppCompatActivity() {
     internal fun saveArchiveSession() {
         if (!::binding.isInitialized) return
         val restorable = tabs.mapNotNull { page ->
-            tabUrls[page]?.takeIf(UrlTools::isHttpOrHttps)?.let { page to it }
+            tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it }
         }
         getSharedPreferences("mal_archive_session", MODE_PRIVATE).edit()
             .putString("tabs", JSONArray(restorable.map { it.second }).toString())
@@ -594,6 +608,7 @@ open class MainActivity : AppCompatActivity() {
                         binding.browserHeader.visibility = View.VISIBLE
                     }
                     activeWeb.canGoBack() && browserVisible -> activeWeb.goBack()
+                    browserVisible && activeWeb in popupOpeners -> closeTab(activeWeb)
                     shortcutMode -> finish()
                     browserVisible -> showHome()
                     else -> finish()
@@ -851,14 +866,13 @@ open class MainActivity : AppCompatActivity() {
                         return true
                     }
                 }
-                if (UrlTools.isHttpOrHttps(url) || url.startsWith("about:") ||
-                    url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("file:")
-                ) return false
-                openExternalScheme(url)
-                return true
+                return handleBrowserNavigation(
+                    tab, url, request.isForMainFrame, request.hasGesture(), request.method
+                )
             }
 
             override fun onLoadStart(browser: CefriumBrowser, url: String) {
+                observeAuthorization(tab, url)
                 tab.pageLoading(url)
                 if (clearancePage === tab) clearancePage = null
                 chromiumMetadataRequestedUrls.remove(tab)
@@ -917,7 +931,7 @@ open class MainActivity : AppCompatActivity() {
                     if (UrlTools.isHttpOrHttps(loadedUrl)) {
                         restorePendingLocalStorage(tab, loadedUrl)
                     }
-                    if (UrlTools.isHttpOrHttps(loadedUrl) || loadedUrl.startsWith("file:", true)) {
+                    if (shouldStorePageUrl(tab, loadedUrl) || loadedUrl.startsWith("file:", true)) {
                         collectChromiumPageMetadata(tab, browser, loadedUrl)
                     }
                 }
@@ -926,8 +940,10 @@ open class MainActivity : AppCompatActivity() {
                 if (!loading) {
                     val url = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(url)) {
-                        database.saveLastUrl(url)
-                        database.markWebsiteOpened(url)
+                        if (shouldStorePageUrl(tab, url)) {
+                            database.saveLastUrl(url)
+                            database.markWebsiteOpened(url)
+                        }
                         binding.urlInput.setText(url)
                         updatePageChromeColor(tab)
                     }
@@ -979,7 +995,7 @@ open class MainActivity : AppCompatActivity() {
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
                 if (isActiveTab(tab)) lastPageTitle = title
                 val pageUrl = browser.url ?: tabUrls[tab]
-                if (!pageUrl.isNullOrBlank()) {
+                if (!pageUrl.isNullOrBlank() && (shouldStorePageUrl(tab, pageUrl) || pageUrl.startsWith("file:", true))) {
                     siteMetadataRepository.record(
                         pageUrl,
                         title = title,
@@ -991,6 +1007,7 @@ open class MainActivity : AppCompatActivity() {
 
             override fun onFaviconUrlsChanged(browser: CefriumBrowser, urls: List<String>) {
                 val pageUrl = browser.url ?: tabUrls[tab] ?: return
+                if (!shouldStorePageUrl(tab, pageUrl) && !pageUrl.startsWith("file:", true)) return
                 if (urls.isEmpty()) {
                     collectChromiumPageMetadata(tab, browser, pageUrl)
                     return
@@ -1012,17 +1029,31 @@ open class MainActivity : AppCompatActivity() {
                 url: String,
                 isUserGesture: Boolean
             ): Boolean {
-                val popupTab = BrowserTab(this@MainActivity, popup)
-                tabs.add(popupTab)
-                binding.tabHost.addView(popupTab)
-                configureBrowserTab(popupTab)
-                selectTab(popupTab)
-                if (url.isNotBlank() && url != "about:blank") popupTab.loadUrl(url)
-                return true
+                if (!canOpenPagePopup(tab, isUserGesture)) return false
+                var child: BrowserTab? = null
+                return runCatching {
+                    val popupTab = BrowserTab(this@MainActivity, popup)
+                    child = popupTab
+                    tabs.add(popupTab)
+                    binding.tabHost.addView(popupTab)
+                    configureBrowserTab(popupTab)
+                    popupOpeners[popupTab] = PopupOpener(tab, shortcutMode, fullscreen)
+                    observeAuthorization(popupTab, url)
+                    selectTab(popupTab)
+                    // Cefrium already opened this popup with the original window as its opener.
+                    true
+                }.getOrElse {
+                    child?.let { closeTab(it, browserAlreadyClosing = true) }
+                    showPopupFailure(tab)
+                    false
+                }
             }
 
             override fun onCloseWindow(browser: CefriumBrowser, popup: CefriumBrowser) {
-                tabs.firstOrNull { it.chromiumBrowser === popup }?.let { closeTab(it) }
+                val page = tabs.firstOrNull { it.chromiumBrowser === popup } ?: return
+                binding.root.post {
+                    if (!isDestroyed) closeTab(page, browserAlreadyClosing = true)
+                }
             }
 
             override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
@@ -1139,7 +1170,10 @@ open class MainActivity : AppCompatActivity() {
                 localSites.response(request) ?: super.shouldInterceptRequest(view, request)
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                url?.let(tab::pageLoading)
+                url?.let {
+                    observeAuthorization(tab, it)
+                    tab.pageLoading(it)
+                }
                 if (clearancePage === tab) clearancePage = null
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
                 if (url != null) tabUrls[tab] = url
@@ -1156,17 +1190,18 @@ open class MainActivity : AppCompatActivity() {
 
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url.toString()
-                if (UrlTools.isHttpOrHttps(url)) {
-                    if (request.isForMainFrame && isActiveTab(tab) &&
-                        BrowserPrefs.isChromiumMigratedUrl(this@MainActivity, url)
-                    ) {
-                        openMigratedUrlInChromium(url, forceNew = false, pinnedMode = shortcutMode)
-                        return true
-                    }
-                    return false
+                if (handleBrowserNavigation(tab, url, request.isForMainFrame, request.hasGesture(), request.method)) {
+                    return true
                 }
-                openExternalScheme(url)
-                return true
+                if (UrlTools.isHttpOrHttps(url) && request.isForMainFrame && isActiveTab(tab) &&
+                    tab !in popupOpeners && authorizationFor(tab) == null &&
+                    !WebAuthorization.isOAuthResponse(url) &&
+                    BrowserPrefs.isChromiumMigratedUrl(this@MainActivity, url)
+                ) {
+                    openMigratedUrlInChromium(url, forceNew = false, pinnedMode = shortcutMode)
+                    return true
+                }
+                return false
             }
 
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -1219,13 +1254,14 @@ open class MainActivity : AppCompatActivity() {
                         pendingCookieWrite = sessionWriter.schedule({ CookieManager.getInstance().flush() },
                             5, java.util.concurrent.TimeUnit.SECONDS)
                     }
-                    database.saveLastUrl(url)
-                    database.markWebsiteOpened(url)
+                    if (shouldStorePageUrl(tab, url)) {
+                        database.saveLastUrl(url)
+                        database.markWebsiteOpened(url)
+                        resolveVisiblePageIdentity(view, url)
+                        notifyKeepAliveUrl(url)
+                    }
                     binding.urlInput.setText(url)
-
-                    resolveVisiblePageIdentity(view, url)
                     updatePageChromeColor(tab)
-                    notifyKeepAliveUrl(url)
                 }
                 updateNavButtons()
             }
@@ -1289,50 +1325,27 @@ open class MainActivity : AppCompatActivity() {
                 isUserGesture: Boolean,
                 resultMsg: android.os.Message
             ): Boolean {
-                val tempWebView = WebView(this@MainActivity)
-                tempWebView.settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    javaScriptCanOpenWindowsAutomatically = true
-                    setSupportMultipleWindows(false)
-                    userAgentString = target.settings.userAgentString
+                if (!canOpenPagePopup(tab, isUserGesture)) return false
+                val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
+                var child: BrowserTab? = null
+                return runCatching {
+                    val popupTab = createBrowserTab(forceLegacy = true)
+                    child = popupTab
+                    popupOpeners[popupTab] = PopupOpener(tab, shortcutMode, fullscreen)
+                    transport.webView = popupTab.webView
+                    selectTab(popupTab)
+                    resultMsg.sendToTarget()
+                    true
+                }.getOrElse {
+                    child?.let(::closeTab)
+                    showPopupFailure(tab)
+                    false
                 }
-                CookieManager.getInstance().setAcceptThirdPartyCookies(tempWebView, true)
-                tempWebView.webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(temp: WebView, request: WebResourceRequest): Boolean {
-                        val url = request.url.toString()
-                        if (url == "about:blank") return false
-                        if (UrlTools.isHttpOrHttps(url)) {
-                            newTab(url)
-                        } else {
-                            openExternalScheme(url)
-                        }
-                        temp.stopLoading()
-                        temp.destroy()
-                        return true
-                    }
+            }
 
-                    override fun onPageStarted(temp: WebView, url: String?, favicon: Bitmap?) {
-                        if (!url.isNullOrBlank() && url != "about:blank" && UrlTools.isHttpOrHttps(url)) {
-                            newTab(url)
-                            temp.stopLoading()
-                            temp.destroy()
-                        }
-                    }
-
-                    override fun onRenderProcessGone(temp: WebView, detail: RenderProcessGoneDetail): Boolean {
-                        runCatching { (temp.parent as? ViewGroup)?.removeView(temp) }
-                        runCatching { temp.destroy() }
-                        return true
-                    }
-                }
-                val transport = resultMsg.obj as WebView.WebViewTransport
-                transport.webView = tempWebView
-                resultMsg.sendToTarget()
-                return true
+            override fun onCloseWindow(window: WebView) {
+                if (window !== target || tab !in popupOpeners) return
+                binding.root.post { if (!isDestroyed) closeTab(tab) }
             }
         }
 
@@ -1348,6 +1361,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun handleLaunchIntent(intent: Intent, initialLaunch: Boolean) {
+        if (handleIncomingBrowserLink(intent)) return
         if (intent.action == BrowserPrefs.ACTION_MIGRATE_LEGACY_SITES) {
             startActivity(Intent(this, SiteMigrationActivity::class.java))
             return
@@ -1947,7 +1961,13 @@ open class MainActivity : AppCompatActivity() {
             "保存到首页" to ::saveCurrentPageToLibrary,
             "添加网页" to { addPanel() },
             "浏览器设置" to { startActivity(Intent(this, SettingsActivity::class.java)) },
-            "返回上一页" to { if (activeWeb.canGoBack()) activeWeb.goBack() else showHome() },
+            "返回上一页" to {
+                when {
+                    activeWeb.canGoBack() -> activeWeb.goBack()
+                    activeWeb in popupOpeners -> closeTab(activeWeb)
+                    else -> showHome()
+                }
+            },
             (if (expanded) "退出全屏" else "进入全屏") to { setFullscreen(!expanded) },
             "网页通知" to ::notificationSettings,
             "获取/重新读取图标和名称" to { refreshCurrentPageIdentity() }
@@ -2184,12 +2204,18 @@ open class MainActivity : AppCompatActivity() {
         val brokenUrl = tabUrls.remove(tab)
         chromiumMetadataRequestedUrls.remove(tab)
         tabs.remove(tab)
+        val opener = removePopupState(tab)
         if (clearancePage === tab) clearancePage = null
         if (edgePage === tab) edgePage = null
         pages.forget(tab)
         bridges.remove(tab)?.close()
         (tab.parent as? ViewGroup)?.removeView(tab)
         runCatching { tab.destroy(rendererGone = true) }
+        if (active && !isFinishing && !isDestroyed && opener != null && opener.tab in tabs) {
+            returnToPopupOpener(opener)
+            Toast.makeText(this, "登录窗口已停止，可从原网页重新打开。", Toast.LENGTH_LONG).show()
+            return true
+        }
         if (active && !isFinishing && !isDestroyed) {
             browserVisible = false
             if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
@@ -2640,26 +2666,193 @@ open class MainActivity : AppCompatActivity() {
         return queued
     }
 
-    private fun openExternalScheme(url: String) {
-        val intent = if (url.startsWith("intent://")) runCatching { Intent.parseUri(url, Intent.URI_INTENT_SCHEME) }.getOrNull()
-        else Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        if (intent == null) {
-            Toast.makeText(this, "无法识别这个跳转链接。", Toast.LENGTH_SHORT).show()
+    private fun canOpenPagePopup(tab: BrowserTab, userGesture: Boolean): Boolean =
+        !isFinishing && !isDestroyed && browserVisible && isActiveTab(tab) &&
+            (userGesture || tab.wasRecentlyTouched(5_000L))
+
+    private fun showPopupFailure(opener: BrowserTab) {
+        binding.root.post {
+            if (!isFinishing && !isDestroyed && opener in tabs) {
+                Toast.makeText(this, "无法打开登录窗口，请回到原网页重试。", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun removePopupState(tab: BrowserTab): PopupOpener? {
+        authorizations.remove(tab)
+        externalReturns.remove(tab)
+        val opener = popupOpeners.remove(tab)
+        popupOpeners.entries.removeAll { it.value.tab === tab }
+        return opener
+    }
+
+    private fun returnToPopupOpener(opener: PopupOpener) {
+        selectTab(opener.tab)
+        if (opener.shortcut) applyDisplayMode(true)
+        else if (opener.immersive) setFullscreen(true)
+    }
+
+    private fun observeAuthorization(tab: BrowserTab, url: String) {
+        WebAuthorization.returnTarget(url)?.let {
+            authorizations[tab] = Authorization(it, android.os.SystemClock.elapsedRealtime())
+        }
+    }
+
+    private fun authorizationFor(tab: BrowserTab): Authorization? =
+        authorizations[tab]?.takeIf {
+            android.os.SystemClock.elapsedRealtime() - it.observedAt < AUTHORIZATION_WINDOW_MS
+        }
+
+    private fun externalReturnTab(url: String): BrowserTab? =
+        externalReturns.entries.filter { (tab, auth) ->
+            tab in tabs && android.os.SystemClock.elapsedRealtime() - auth.observedAt < AUTHORIZATION_WINDOW_MS &&
+                auth.target.matches(url)
+        }.singleOrNull()?.key
+
+    internal fun isAwaitingBrowserReturn(url: String): Boolean = externalReturnTab(url) != null
+
+    internal fun completeExternalBrowserReturn(url: String): Boolean {
+        val tab = externalReturnTab(url) ?: return false
+        externalReturns.remove(tab)
+        pages.clear()
+        if (!isActiveTab(tab) || !browserVisible) selectTab(tab)
+        tab.loadUrl(url)
+        return true
+    }
+
+    private fun handleIncomingBrowserLink(intent: Intent): Boolean {
+        if (intent.action != Intent.ACTION_VIEW) return false
+        val url = intent.dataString?.takeIf(UrlTools::isHttpOrHttps) ?: return false
+        val uri = Uri.parse(url)
+        if (uri.host.isNullOrBlank() || uri.userInfo != null) return true
+        if ((application as MinimalBrowserApp).routeExternalBrowserReturn(this, url)) return true
+        if (WebAuthorization.isOAuthResponse(url)) {
+            Toast.makeText(this, "找不到对应的登录窗口，请回到原网页重新登录。", Toast.LENGTH_LONG).show()
+            return true
+        }
+        if (this is ShortcutActivity || localSites.isLocalUrl(url)) return true
+        newTab(url)
+        return true
+    }
+
+    private fun shouldStorePageUrl(tab: BrowserTab, url: String): Boolean =
+        UrlTools.isHttpOrHttps(url) && !WebAuthorization.isOAuthResponse(url) &&
+            !WebAuthorization.isDiscordAuthorization(url) && WebAuthorization.returnTarget(url) == null &&
+            authorizationFor(tab)?.target?.matches(url) != true
+
+    private fun handleBrowserNavigation(
+        tab: BrowserTab,
+        url: String,
+        mainFrame: Boolean,
+        userGesture: Boolean,
+        method: String
+    ): Boolean {
+        val isWeb = UrlTools.isHttpOrHttps(url)
+        if (isWeb) {
+            if (!mainFrame) return false
+            observeAuthorization(tab, url)
+            if (!userGesture || !method.equals("GET", true) || !isActiveTab(tab) || !browserVisible ||
+                !url.startsWith("https:", true) || localSites.isLocalUrl(url) || WebAuthorization.isOAuthResponse(url)
+            ) return false
+            val auth = authorizationFor(tab)
+            if (auth?.target?.matches(url) == true) return false
+            if (WebAuthorization.isDiscordAuthorization(url)) {
+                if (auth == null || !isDefaultBrowser() || !hasVerifiedDiscordLink(url)) return false
+                return tryOpenWebAppLink(url, DISCORD_PACKAGE, tab, auth)
+            }
+            if (auth != null || tab in popupOpeners) return false
+            val currentHost = tab.url?.let { Uri.parse(it).host }
+            if (currentHost.equals(Uri.parse(url).host, ignoreCase = true)) return false
+            return tryOpenWebAppLink(url, null, tab, null)
+        }
+
+        val scheme = Uri.parse(url).scheme?.lowercase(Locale.ROOT)
+        if (scheme in setOf("about", "data", "blob", "file", "javascript", null)) return false
+        if (!mainFrame || !isActiveTab(tab) || !browserVisible) return true
+        // Complete the handoff outside the engine's navigation callback.
+        binding.root.post {
+            if (!isFinishing && !isDestroyed && isActiveTab(tab) && browserVisible) {
+                offerExternalApp(tab, url, userGesture)
+            }
+        }
+        return true
+    }
+
+    private fun isDefaultBrowser(): Boolean = runCatching {
+        getSystemService(android.app.role.RoleManager::class.java)
+            ?.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER) == true
+    }.getOrDefault(false)
+
+    private fun hasVerifiedDiscordLink(url: String): Boolean {
+        if (Build.VERSION.SDK_INT < 31) return false
+        val host = Uri.parse(url).host ?: return false
+        return runCatching {
+            getSystemService(android.content.pm.verify.domain.DomainVerificationManager::class.java)
+                ?.getDomainVerificationUserState(DISCORD_PACKAGE)?.let { state ->
+                    state.isLinkHandlingAllowed &&
+                        state.hostToStateMap[host] == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+                } == true
+        }.getOrDefault(false)
+    }
+
+    private fun tryOpenWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
+        if (Build.VERSION.SDK_INT < 30) return false
+        val uri = Uri.parse(url)
+        if (uri.host.isNullOrBlank() || uri.userInfo != null) return false
+        val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE).apply {
+            setPackage(preferredPackage)
+            addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
+        }
+        if (!runCatching { startActivity(intent) }.isSuccess) return false
+        val openedAt = android.os.SystemClock.elapsedRealtime()
+        externalAppOpenedAt = openedAt
+        if (auth != null) externalReturns[tab] = auth.copy(observedAt = openedAt)
+        return true
+    }
+
+    private fun offerExternalApp(tab: BrowserTab, url: String, userGesture: Boolean) {
+        val link = ExternalAppLink.parse(url)
+        if (link == null || link.packageName == packageName) {
+            Toast.makeText(this, "这个外部链接无法打开。", Toast.LENGTH_SHORT).show()
             return
         }
-        try {
-            if (intent.resolveActivity(packageManager) != null) {
-                startActivity(intent)
+        val fallback = link.browserFallback
+        val auth = WebAuthorization.returnTarget(link.address.toString())?.let {
+            Authorization(it, android.os.SystemClock.elapsedRealtime())
+        } ?: authorizationFor(tab) ?: popupOpeners[tab]?.tab?.let(::authorizationFor)
+        fun continueInBrowser() {
+            if (!fallback.isNullOrBlank() && fallback != tab.url) tab.loadUrl(fallback)
+        }
+        fun launch() {
+            if (tab !in tabs || !isActiveTab(tab) || isFinishing || isDestroyed) return
+            val opened = runCatching {
+                startActivity(link.viewIntent(DISCORD_PACKAGE))
+            }.isSuccess
+            if (opened) {
+                val openedAt = android.os.SystemClock.elapsedRealtime()
+                externalAppOpenedAt = openedAt
+                if (auth != null) externalReturns[tab] = auth.copy(observedAt = openedAt)
                 return
             }
-            val fallback = intent.getStringExtra("browser_fallback_url")?.takeIf(UrlTools::isHttpOrHttps)
-            if (!fallback.isNullOrBlank()) {
-                activeWeb.loadUrl(fallback)
-            } else {
-                Toast.makeText(this, "手机没有可处理这个跳转的应用。", Toast.LENGTH_SHORT).show()
-            }
-        } catch (_: Exception) {
-            Toast.makeText(this, "无法打开这个链接。", Toast.LENGTH_SHORT).show()
+            if (!fallback.isNullOrBlank()) continueInBrowser()
+            else Toast.makeText(this, "无法打开对应应用，当前网页已保留。", Toast.LENGTH_LONG).show()
+        }
+
+        val discord = link.address.scheme.equals("discord", true) || link.packageName == DISCORD_PACKAGE
+        if (discord && auth != null && !fallback.isNullOrBlank() && !isDefaultBrowser()) {
+            continueInBrowser()
+        } else if (userGesture || tab.wasRecentlyTouched(3_000L)) {
+            launch()
+        } else if (!externalAppPrompt) {
+            externalAppPrompt = true
+            val dialog = MalDialog(this).setTitle(if (discord) "用 Discord 继续？" else "打开外部应用？")
+                .setPositiveButton("打开") { _, _ -> externalAppPrompt = false; launch() }
+                .setNegativeButton(if (fallback != null) "留在浏览器" else "取消") { _, _ ->
+                    externalAppPrompt = false
+                    continueInBrowser()
+                }
+                .setOnCancelListener { externalAppPrompt = false }
+            dialog.show()
         }
     }
 
@@ -2711,8 +2904,10 @@ open class MainActivity : AppCompatActivity() {
 
     private fun selectTab(page: BrowserTab) {
         if (activeWeb !== page) {
-            if (browserVisible && !mainRendererGone) pages.capture(activeWeb)
-            activeWeb.onPause()
+            if (activeWeb in tabs && popupOpeners[page]?.tab !== activeWeb) {
+                if (browserVisible && !mainRendererGone) pages.capture(activeWeb)
+                runCatching { activeWeb.onPause() }
+            }
             pendingWebPermissionRequest?.deny()
             pendingWebPermissionRequest = null
             denyPendingCefriumPermission(activeWeb)
@@ -2720,7 +2915,7 @@ open class MainActivity : AppCompatActivity() {
         val stayImmersive = browserVisible && fullscreen
         activeWeb = page
         for (tab in tabs) tab.visibility = if (tab === page) View.VISIBLE else View.GONE
-        page.onResume()
+        runCatching { page.onResume() }
         if (deferredLoads.remove(page)) tabUrls[page]?.let(page::loadUrl)
         showBrowserUi()
         if (stayImmersive) setFullscreen(true)
@@ -2731,26 +2926,32 @@ open class MainActivity : AppCompatActivity() {
         updateNavButtons()
     }
 
-    private fun closeTab(page: BrowserTab) {
+    private fun closeTab(page: BrowserTab) = closeTab(page, browserAlreadyClosing = false)
+
+    private fun closeTab(page: BrowserTab, browserAlreadyClosing: Boolean) {
         val index = tabs.indexOf(page)
         if (index < 0) return
+        val opener = removePopupState(page)
         if (fileChooserPage === page) cancelWebFileChooser()
         denyPendingCefriumPermission(page)
         if (tabs.size == 1) {
             createBrowserTab()
         }
         tabs.remove(page)
-        if (activeWeb === page) selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])
+        if (activeWeb === page) {
+            if (opener != null && opener.tab in tabs) returnToPopupOpener(opener)
+            else selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])
+        }
         bridges.remove(page)?.close()
         cefriumBridges.remove(page)?.close()
         deferredLoads.remove(page)
         tabUrls.remove(page)
         binding.tabHost.removeView(page)
-        page.stopLoading()
+        if (!browserAlreadyClosing) runCatching { page.stopLoading() }
         if (clearancePage === page) clearancePage = null
         if (edgePage === page) edgePage = null
         pages.forget(page)
-        page.destroy()
+        runCatching { page.destroy(browserAlreadyClosing = browserAlreadyClosing) }
         updateNavButtons()
         if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) showHome()
     }
@@ -3700,6 +3901,8 @@ open class MainActivity : AppCompatActivity() {
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val DISCORD_PACKAGE = "com.discord"
+        private const val AUTHORIZATION_WINDOW_MS = 10 * 60 * 1000L
         private const val DISPLAY_FULLSCREEN = "fullscreen"
         private const val EXTRA_RENDERER_RECOVERY_URL = "renderer_recovery_url"
         private const val STATE_CURRENT_URL = "state_current_url"

@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
@@ -75,6 +76,16 @@ internal class BrowserTab private constructor(
         get() = legacy?.progress ?: chromiumBrowser?.let { if (it.isClosed()) 0 else it.getProgress() } ?: 0
     val settings: WebSettings
         get() = webView.settings
+
+    private var lastTouchAt = 0L
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_UP) lastTouchAt = android.os.SystemClock.elapsedRealtime()
+        return super.dispatchTouchEvent(event)
+    }
+
+    fun wasRecentlyTouched(windowMs: Long): Boolean =
+        lastTouchAt != 0L && android.os.SystemClock.elapsedRealtime() - lastTouchAt <= windowMs
 
     fun setFavicon(bitmap: Bitmap?) {
         chromiumFavicon = bitmap
@@ -285,7 +296,7 @@ internal class BrowserTab private constructor(
         legacy?.removeJavascriptInterface(name)
     }
 
-    fun destroy(rendererGone: Boolean = false) {
+    fun destroy(rendererGone: Boolean = false, browserAlreadyClosing: Boolean = false) {
         removeCallbacks(loadTimeout)
         clearPageStatus()
         onReturnHome = null
@@ -298,7 +309,7 @@ internal class BrowserTab private constructor(
             legacy.destroy()
         } else {
             val browser = chromiumBrowser ?: return
-            if (!browser.isClosed()) {
+            if (!browserAlreadyClosing && !browser.isClosed()) {
                 (browser.getSurfaceContainer().parent as? ViewGroup)?.removeView(browser.getSurfaceContainer())
                 browser.close()
             }
