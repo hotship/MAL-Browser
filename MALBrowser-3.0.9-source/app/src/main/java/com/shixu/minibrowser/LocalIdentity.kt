@@ -68,7 +68,7 @@ internal object LocalIdentity {
                 if (character == quote) quote = null
             } else {
                 when (character) {
-                    '"', '\\'' -> quote = character
+                    '"', '\'' -> quote = character
                     '>' -> return index
                 }
             }
