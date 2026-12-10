@@ -110,6 +110,48 @@ jobs:
           "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --no-daemon \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
 
+      - name: Verify WebAuthn credential classes in the signed APK
+        working-directory: MALBrowser-3.0.9-source
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re
+          import struct
+          import zipfile
+
+          prefix = b"Lcom/google/android/gms/identitycredentials/"
+          required = {prefix + name + b";" for name in (
+              b"IdentityCredentialManager",
+              b"IdentityCredentialManager$Companion",
+              b"IdentityCredentialClient",
+              b"SignalCredentialStateRequest",
+          )}
+
+          def dex_table(dex, offset, fmt):
+              count, start = struct.unpack_from("<II", dex, offset)
+              return struct.iter_unpack(fmt, memoryview(dex)[start:start + count * struct.calcsize(fmt)])
+
+          def descriptor(dex, offset):
+              while dex[offset] & 0x80:
+                  offset += 1
+              offset += 1
+              return dex[offset:dex.index(b"\0", offset)]
+
+          with zipfile.ZipFile("app/build/outputs/apk/release/app-release.apk") as apk:
+              for name in apk.namelist():
+                  if not re.fullmatch(r"classes\d*\.dex", name):
+                      continue
+                  dex = apk.read(name)
+                  strings = [offset for offset, in dex_table(dex, 56, "<I")]
+                  types = [string_id for string_id, in dex_table(dex, 64, "<I")]
+                  for class_def in dex_table(dex, 96, "<8I"):
+                      required.discard(descriptor(dex, strings[types[class_def[0]]]))
+
+          if required:
+              raise SystemExit("Missing WebAuthn runtime classes: " + ", ".join(x.decode() for x in sorted(required)))
+          print("PASS: signed APK contains the WebAuthn credential reporting classes.")
+          PY
+
       - name: Verify exact 3.0.9 signing identity and Android upgrade metadata
         working-directory: MALBrowser-3.0.9-source
         shell: bash
