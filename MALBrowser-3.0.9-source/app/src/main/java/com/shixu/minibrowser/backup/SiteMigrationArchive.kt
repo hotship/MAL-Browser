@@ -313,6 +313,14 @@ internal object SiteMigrationArchive {
         return runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrNull()
     }
 
+    fun removePendingState(context: Context, url: String): Boolean {
+        val origin = originOf(url)
+        if (origin.isBlank()) return true
+        val file = pendingFile(context, origin)
+        val temporary = File(file.parentFile, file.name + ".tmp")
+        return listOf(file, temporary).count { it.exists() && !it.delete() } == 0
+    }
+
     fun markCookiesApplied(context: Context, url: String) = updatePending(context, url, "cookiesApplied")
     fun markLocalStorageApplied(context: Context, url: String) = updatePending(context, url, "localStorageApplied")
 

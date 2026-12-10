@@ -536,6 +536,34 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         return shortcutIds
     }
 
+    fun deleteSiteMetadataMatching(matches: (String) -> Boolean): List<String> {
+        val db = writableDatabase
+        val entries = mutableListOf<Pair<String, String?>>()
+        db.beginTransaction()
+        try {
+            db.query("site_metadata", arrayOf("site_key", "original_url", "icon_local_path"),
+                null, null, null, null, null).use { rows ->
+                while (rows.moveToNext()) {
+                    if (matches(rows.getString(1))) entries.add(rows.getString(0) to rows.getString(2))
+                }
+            }
+            entries.forEach { (key, _) -> db.delete("site_metadata", "site_key = ?", arrayOf(key)) }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return entries.mapNotNull { it.second }
+    }
+
+    fun referencedSiteMetadataIcons(): Set<String> {
+        val icons = mutableSetOf<String>()
+        readableDatabase.query("site_metadata", arrayOf("icon_local_path"), "icon_local_path IS NOT NULL",
+            null, null, null, null).use { rows ->
+            while (rows.moveToNext()) icons.add(rows.getString(0))
+        }
+        return icons
+    }
+
     fun deleteWebsite(id: Long) {
         writableDatabase.delete("saved_website", "id = ?", arrayOf(id.toString()))
     }

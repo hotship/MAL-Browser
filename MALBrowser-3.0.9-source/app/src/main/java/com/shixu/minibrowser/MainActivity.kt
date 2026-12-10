@@ -73,6 +73,7 @@ import com.cefrium.CefriumChromeClient
 import com.cefrium.CefriumDownloadClient
 import com.cefrium.CefriumPermission
 import com.cefrium.CefriumPermissionRequest
+import com.cefrium.CefriumLoadError
 import com.cefrium.CefriumNavigationClient
 import com.cefrium.CefriumNavigationRequest
 import com.cefrium.CefriumRendererTerminationStatus
@@ -376,8 +377,10 @@ open class MainActivity : AppCompatActivity() {
         }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
         syncChromiumPageVisibility(activityVisible = false)
-        CookieManager.getInstance().flush()
-        if (!(application as MinimalBrowserApp).closingForArchive && BrowserPrefs.keepAlive(this)) {
+        sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
+        if (!(application as MinimalBrowserApp).closingForArchive &&
+            !activeWeb.isChromium && BrowserPrefs.keepAlive(this)
+        ) {
             val url = if (!mainRendererGone) activeWeb.url?.takeIf(UrlTools::isHttpOrHttps) ?: database.getLastUrl() else database.getLastUrl()
             val intent = Intent(this, KeepAliveService::class.java)
                 .setAction(KeepAliveService.ACTION_RESUME_WEB)
@@ -813,6 +816,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun configureBrowserTab(tab: BrowserTab) {
+        tab.onReturnHome = ::showHome
         if (tab.isChromium) configureCefriumTab(tab) else configureWebView(tab)
     }
 
@@ -836,9 +840,12 @@ open class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val url = request.url
                 if (UrlTools.isHttpOrHttps(url)) applyPendingCookiesToChromium(tab, url)
-                if (localSites.isLocalUrl(url) && !localSites.registerCefrium(browser.profile, url)) {
-                    Toast.makeText(this@MainActivity, "本地网页文件不存在或无法注册，已阻止打开。", Toast.LENGTH_LONG).show()
-                    return true
+                if (localSites.isLocalUrl(url)) {
+                    val mainFrameMissing = request.isForMainFrame && !localSites.hasEntry(url)
+                    if (mainFrameMissing || !localSites.registerCefrium(browser.profile, url)) {
+                        if (request.isForMainFrame) showNavigationError(tab, url, "本地网页文件不存在或无法打开。")
+                        return true
+                    }
                 }
                 if (UrlTools.isHttpOrHttps(url) || url.startsWith("about:") ||
                     url.startsWith("data:") || url.startsWith("blob:") || url.startsWith("file:")
@@ -848,6 +855,7 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onLoadStart(browser: CefriumBrowser, url: String) {
+                tab.pageLoading(url)
                 if (clearancePage === tab) clearancePage = null
                 chromiumMetadataRequestedUrls.remove(tab)
                 if (url.isNotBlank()) tabUrls[tab] = url
@@ -868,13 +876,39 @@ open class MainActivity : AppCompatActivity() {
                 if (isActiveTab(tab) && browserVisible) binding.urlInput.setText(url)
             }
 
+            override fun onDocumentAvailable(browser: CefriumBrowser) {
+                tab.pageAvailable()
+            }
+
+            override fun onLoadError(browser: CefriumBrowser, error: CefriumLoadError) {
+                if (error.errorCode == -3) return // A navigation was intentionally cancelled.
+                val message = when (error.errorCode) {
+                    -105 -> "找不到网站地址。"
+                    -106 -> "当前设备未连接网络。"
+                    -102 -> "网站拒绝连接。"
+                    -7, -118 -> "连接网站超时。"
+                    else -> "网页加载失败（代码 ${error.errorCode}）。"
+                }
+                showNavigationError(tab, error.failedUrl.orEmpty(), message)
+            }
+
+            override fun onRenderProcessUnresponsive(browser: CefriumBrowser) {
+                tab.rendererUnresponsive()
+            }
+
+            override fun onRenderProcessResponsive(browser: CefriumBrowser) {
+                tab.rendererResponsive()
+            }
+
             override fun onLoadingStateChanged(
                 browser: CefriumBrowser,
                 loading: Boolean,
                 canGoBack: Boolean,
                 canGoForward: Boolean
             ) {
+                if (tab.hasPageError) return
                 if (!loading) {
+                    tab.pageAvailable()
                     val loadedUrl = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(loadedUrl)) {
                         restorePendingLocalStorage(tab, loadedUrl)
@@ -892,14 +926,13 @@ open class MainActivity : AppCompatActivity() {
                         database.markWebsiteOpened(url)
                         binding.urlInput.setText(url)
                         updatePageChromeColor(tab)
-                        notifyKeepAliveUrl(url)
                     }
                 }
                 updateNavButtons()
             }
 
             override fun onProgressChanged(browser: CefriumBrowser, percent: Int) {
-                if (!isActiveTab(tab)) return
+                if (!isActiveTab(tab) || tab.hasPageError) return
                 binding.loadingProgress.progress = percent.coerceIn(0, 100)
                 binding.loadingProgress.visibility = if (percent in 1..99) View.VISIBLE else View.GONE
             }
@@ -1077,6 +1110,7 @@ open class MainActivity : AppCompatActivity() {
                 localSites.response(request) ?: super.shouldInterceptRequest(view, request)
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                url?.let(tab::pageLoading)
                 if (clearancePage === tab) clearancePage = null
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
                 if (url != null) tabUrls[tab] = url
@@ -1113,8 +1147,41 @@ open class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                tab.pageAvailable()
+            }
+
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError
+            ) {
+                if (!request.isForMainFrame) return
+                val message = when (error.errorCode) {
+                    WebViewClient.ERROR_HOST_LOOKUP -> "找不到网站地址。"
+                    WebViewClient.ERROR_CONNECT -> "无法连接网站。"
+                    WebViewClient.ERROR_TIMEOUT -> "连接网站超时。"
+                    WebViewClient.ERROR_FAILED_SSL_HANDSHAKE -> "网站的安全连接未能建立。"
+                    else -> "网页加载失败（代码 ${error.errorCode}）。"
+                }
+                showNavigationError(tab, request.url.toString(), message)
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView, request: WebResourceRequest, response: android.webkit.WebResourceResponse
+            ) {
+                if (!request.isForMainFrame) return
+                val url = request.url.toString()
+                val message = if (localSites.isLocalUrl(url) && response.statusCode == 404) {
+                    "本地网页入口文件不存在。"
+                } else {
+                    "网站返回错误（HTTP ${response.statusCode}）。"
+                }
+                showNavigationError(tab, url, message, showServerPage = !localSites.isLocalUrl(url))
+            }
+
             override fun onPageFinished(view: WebView, url: String) {
                 super.onPageFinished(view, url)
+                if (tab.hasPageError) return
+                tab.pageAvailable()
                 view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
                 if (!isActiveTab(tab)) return
                 binding.loadingProgress.visibility = View.GONE
@@ -1617,82 +1684,136 @@ open class MainActivity : AppCompatActivity() {
             }.show()
     }
 
-    private fun siteKey(url: String): String {
-        val host = Uri.parse(url).host.orEmpty().lowercase(java.util.Locale.ROOT)
-        return runCatching {
-            val domain = com.google.common.net.InternetDomainName.from(host)
-            when {
-                domain.isUnderPublicSuffix -> domain.topPrivateDomain().toString()
-                domain.hasPublicSuffix() || com.google.common.net.InetAddresses.isInetAddress(host) -> host
-                else -> host.split('.').takeLast(2).joinToString(".")
-            }
-        }.getOrDefault(host)
-    }
+    private fun siteKey(url: String): String = SiteStorage.key(Uri.parse(url).host.orEmpty())
+
+    private fun retainedSiteUrls(): Set<String> =
+        (database.getWebsites().map { it.url } + localIndex.all.keys + database.getAllShortcuts().map { it.url }).toSet()
 
     private fun confirmSiteRemoval(chosen: List<SavedWebsite>) {
         val urls = chosen.map { it.url }.toSet()
         val groups = urls.map(::siteKey).filter(String::isNotEmpty).toSet()
-        val others = database.getWebsites().map { it.url } + localIndex.all.keys + database.getAllShortcuts().map { it.url }
-        val protected = others.filterNot { it in urls }.map(::siteKey).toSet()
-        val legacy = urls.filter { Uri.parse(it).host.orEmpty().endsWith(".mal.invalid") }.map(::siteKey)
-        val supported = androidx.webkit.WebViewFeature.isFeatureSupported("DELETE_BROWSING_DATA")
-        val purge = if (supported) groups - protected - legacy.toSet() - "mal.invalid" else emptySet()
+        val kept = retainedSiteUrls() - urls
+        val shared = groups.intersect(kept.map(::siteKey).toSet())
         val message = buildString {
-            append("从首页删除选中的 ").append(chosen.size).append(" 个网页。")
-            if (purge.isNotEmpty()) append("\n同时清除以下站点及其子域的登录、存档和缓存：\n").append(purge.joinToString("\n"))
-            if ((groups - purge).isNotEmpty()) append("\n共享站点、旧版本地站点或内核不支持单站清理的网页仅移除入口，保留站点数据。")
-            if (urls.any { localIndex.contains(it) }) append("\n仅由所选入口使用的本地网页文件也将删除。")
+            append("移除选中的网页，并清除它们的登录状态、网页存档、缓存和本地导入文件。")
+            if (shared.isNotEmpty()) append("\n其他入口仍在使用的同站数据，会在最后一个入口移除时清除。")
+            if (urls.any(localSites::isLocalUrl) && kept.any(localSites::isLocalUrl)) {
+                append("\n旧版本地网址共用的 WebView 数据，会在最后一个本地网站移除时清除。")
+            }
         }
-        MalDialog(this).setTitle("删除网页和数据？").setMessage(message)
-            .setNegativeButton("取消", null).setPositiveButton("确认删除") { _, _ ->
-                tabs.toList().filter {
-                    val url = it.url ?: tabUrls[it].orEmpty()
-                    url in urls || siteKey(url) in purge
-                }.forEach(::closeTab)
-                val dirs = mutableListOf<File>()
-                val icons = chosen.mapNotNull { it.iconPath }.toMutableSet()
-                icons.addAll(database.getAllShortcuts().filter { it.url in urls }.mapNotNull { it.iconPath })
-                chosen.forEach { site ->
-                    val ids = database.deleteWebsiteAndShortcutMappings(site.id, site.url)
-                    ShortcutManagerHelper.disableShortcuts(this, ids)
-                    if (localIndex.contains(site.url) && others.none { it !in urls && Uri.parse(it).host == Uri.parse(site.url).host }) {
-                        val host = Uri.parse(site.url).host.orEmpty()
-                        val id = host.substringBefore('.').removeSuffix("-mal")
-                        if (runCatching { UUID.fromString(id).toString() == id }.getOrDefault(false))
-                            dirs.add(File(File(filesDir, "local_sites"), id))
-                        localIndex.edit().remove(site.url).apply()
-                    }
-                }
-                icons.removeAll(database.getWebsites().mapNotNull { it.iconPath }.toSet())
-                icons.removeAll(database.getAllShortcuts().mapNotNull { it.iconPath }.toSet())
-                if (BrowserPrefs.localSelectionInitialized(this)) BrowserPrefs.setLocalSelectedUrls(this, BrowserPrefs.localSelectedUrls(this) - urls)
-                if (BrowserPrefs.githubSelectionInitialized(this)) BrowserPrefs.setGithubSelectedUrls(this, BrowserPrefs.githubSelectedUrls(this) - urls)
-                if (database.getLastUrl() in urls || siteKey(database.getLastUrl().orEmpty()) in purge) database.saveLastUrl("")
-                var remaining = purge.size + 1
-                var failed = false
-                fun complete(ok: Boolean) {
-                    if (!ok) failed = true
-                    if (--remaining == 0 && !isDestroyed) Toast.makeText(this,
-                        if (failed) "网页已移除，部分数据未能清除" else "删除完成", Toast.LENGTH_SHORT).show()
-                }
-                purge.forEach { domain ->
-                    runCatching {
-                        androidx.webkit.WebStorageCompat.deleteBrowsingDataForSite(android.webkit.WebStorage.getInstance(), domain) { complete(true) }
-                    }.onFailure { complete(false) }
-                }
-                importWorker.execute {
-                    var ok = true
-                    val iconDirs = listOf("website_icons", "shortcut_icons").map { File(filesDir, it).canonicalFile }
-                    icons.forEach { path ->
-                        val file = File(path).let { if (it.isAbsolute) it else File(filesDir, path) }.canonicalFile
-                        if (iconDirs.any { file.path.startsWith(it.path + File.separator) } &&
-                            file.isFile && !file.delete()) ok = false
-                    }
-                    dirs.forEach { if (it.exists() && !it.deleteRecursively()) ok = false }
-                    runOnUiThread { complete(ok) }
-                }
-                refreshHome()
+        MalDialog(this).setTitle("移除网页并清除数据？").setMessage(message)
+            .setNegativeButton("取消", null).setPositiveButton("确认移除") { _, _ ->
+                removeSites(chosen, urls)
             }.show()
+    }
+
+    private fun removeSites(chosen: List<SavedWebsite>, urls: Set<String>) {
+        val kept = retainedSiteUrls() - urls
+        val keepGroups = kept.map(::siteKey).toSet()
+        val purge = SiteStorage.clearableSites(urls.map(::siteKey).toSet(), keepGroups)
+        val targets = SiteStorage.engineTargets(purge, keepGroups)
+        val matches = { url: String -> url in urls || siteKey(url) in purge }
+        (application as MinimalBrowserApp).closeTabsForRemovedSites(matches)
+        if (database.getLastUrl()?.let(matches) == true) {
+            database.saveLastUrl("")
+            stopService(Intent(this, KeepAliveService::class.java))
+        }
+
+        val icons = chosen.mapNotNull { it.iconPath }.toMutableSet()
+        icons.addAll(database.getAllShortcuts().filter { it.url in urls }.mapNotNull { it.iconPath })
+        chosen.forEach { site ->
+            val ids = database.deleteWebsiteAndShortcutMappings(site.id, site.url)
+            ShortcutManagerHelper.disableShortcuts(this, ids)
+        }
+        localIndex.edit().apply {
+            urls.forEach { remove(it) }
+        }.apply()
+        icons.addAll(database.deleteSiteMetadataMatching(matches))
+        icons.removeAll(database.referencedSiteMetadataIcons())
+        icons.removeAll(database.getWebsites().mapNotNull { it.iconPath }.toSet())
+        icons.removeAll(database.getAllShortcuts().mapNotNull { it.iconPath }.toSet())
+        if (BrowserPrefs.localSelectionInitialized(this)) {
+            BrowserPrefs.setLocalSelectedUrls(this, BrowserPrefs.localSelectedUrls(this) - urls)
+        }
+        if (BrowserPrefs.githubSelectionInitialized(this)) {
+            BrowserPrefs.setGithubSelectedUrls(this, BrowserPrefs.githubSelectedUrls(this) - urls)
+        }
+        val pendingMigrations = (BrowserPrefs.chromiumMigratedUrls(this) + urls).filter(matches)
+        BrowserPrefs.removeChromiumMigratedUrls(this, matches)
+
+        val systemWebView = androidx.webkit.WebViewFeature.isFeatureSupported(
+            androidx.webkit.WebViewFeature.DELETE_BROWSING_DATA
+        )
+        val profile = if (targets.isNotEmpty()) runCatching { CefriumRuntime.persistentProfile() }.getOrNull() else null
+        var remaining = 1 + targets.size * 2
+        var failed = false
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        fun complete(ok: Boolean) {
+            if (!ok) failed = true
+            if (--remaining == 0 && !isDestroyed) {
+                Toast.makeText(this,
+                    if (failed) "网页已移除，部分浏览器数据未能清除" else "网页和对应数据已处理",
+                    Toast.LENGTH_LONG).show()
+            }
+        }
+        fun clearWithTimeout(start: (Runnable) -> Unit) {
+            var reported = false
+            fun report(ok: Boolean) {
+                if (reported) return
+                reported = true
+                complete(ok)
+            }
+            val timeout = Runnable { report(false) }
+            handler.postDelayed(timeout, 15_000)
+            runCatching {
+                start(Runnable {
+                    handler.post {
+                        handler.removeCallbacks(timeout)
+                        report(true)
+                    }
+                })
+            }.onFailure {
+                handler.removeCallbacks(timeout)
+                report(false)
+            }
+        }
+        targets.forEach { domain ->
+            if (systemWebView) clearWithTimeout { done ->
+                androidx.webkit.WebStorageCompat.deleteBrowsingDataForSite(
+                    android.webkit.WebStorage.getInstance(), domain, done
+                )
+            } else complete(false)
+            if (profile != null) clearWithTimeout { done ->
+                profile.clearSiteData(domain, done)
+            } else complete(false)
+        }
+
+        val localIds = urls.filter(localSites::isLocalUrl).map(::siteKey).toSet()
+            .intersect(purge).map { it.removeSuffix("-mal.invalid") }
+        importWorker.execute {
+            val ok = runCatching {
+                val iconDirs = listOf("website_icons", "shortcut_icons").map { File(filesDir, it).canonicalFile }
+                val iconFiles = icons.map { path ->
+                    File(path).let { if (it.isAbsolute) it else File(filesDir, path) }.canonicalFile
+                }.filter { file -> iconDirs.any { file.path.startsWith(it.path + File.separator) } }
+                val localDirs = localIds.filter { runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false) }
+                    .map { File(File(filesDir, "local_sites"), it) }
+                val failedFiles = (iconFiles + localDirs).count { it.exists() && !it.deleteRecursively() }
+                val failedMigrations = pendingMigrations.count { !SiteMigrationArchive.removePendingState(this, it) }
+                failedFiles + failedMigrations == 0
+            }.getOrDefault(false)
+            handler.post { complete(ok) }
+        }
+        refreshHome()
+    }
+
+    internal fun closeTabsForRemovedSites(matches: (String) -> Boolean) {
+        if (!::activeWeb.isInitialized || isDestroyed || isFinishing) return
+        tabs.filter { tab ->
+            val savedUrl = tabUrls[tab].orEmpty()
+            val actualUrl = tab.url.orEmpty()
+            matches(savedUrl) || matches(actualUrl)
+        }.sortedBy { isActiveTab(it) }.forEach(::closeTab)
     }
 
     private fun chooseCategory(site: SavedWebsite) {
@@ -2034,7 +2155,7 @@ open class MainActivity : AppCompatActivity() {
         pages.forget(tab)
         bridges.remove(tab)?.close()
         (tab.parent as? ViewGroup)?.removeView(tab)
-        tab.destroy()
+        runCatching { tab.destroy(rendererGone = true) }
         if (active && !isFinishing && !isDestroyed) {
             browserVisible = false
             if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
@@ -2065,37 +2186,39 @@ open class MainActivity : AppCompatActivity() {
         status: CefriumRendererTerminationStatus,
         errorCode: Int
     ) {
-        val active = isActiveTab(tab)
-        val brokenUrl = tabUrls.remove(tab)
+        if (tab !in tabs || isFinishing || isDestroyed) return
         if (fileChooserPage === tab) cancelWebFileChooser()
+        denyPendingCefriumPermission(tab)
         if (clearancePage === tab) clearancePage = null
         if (edgePage === tab) edgePage = null
-        deferredLoads.remove(tab)
-        tabs.remove(tab)
+        chromiumMetadataRequestedUrls.remove(tab)
         pages.forget(tab)
-        bridges.remove(tab)?.close()
-        cefriumBridges.remove(tab)?.close()
-        (tab.parent as? ViewGroup)?.removeView(tab)
-        tab.destroy()
+        showNavigationError(
+            tab, tabUrls[tab].orEmpty(),
+            "Chromium 渲染进程已停止（$status，代码 $errorCode）。重新打开会使用此页面原来的内核。"
+        )
+    }
 
-        if (active && !isFinishing && !isDestroyed) {
-            chromiumUnavailableForSession = true
-            browserVisible = false
-            if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
-            activeWeb = createBrowserTab(forceLegacy = true)
-            showHome()
-            val message = "内置 Chromium 渲染进程已停止（$status，代码 $errorCode）。MAL 已自动切回旧版 WebView；原有网站数据仍保留。"
-            binding.root.post {
-                if (!isFinishing && !isDestroyed && !browserVisible) {
-                    MalDialog(this)
-                        .setTitle("已切回旧版内核")
-                        .setMessage(message)
-                        .setPositiveButton("知道了", null)
-                        .show()
-                }
-            }
+    private fun showNavigationError(
+        tab: BrowserTab,
+        url: String,
+        message: String,
+        showServerPage: Boolean = false
+    ) {
+        if (tab !in tabs || isFinishing || isDestroyed) return
+        val target = url.ifBlank { tabUrls[tab] ?: tab.url.orEmpty() }
+        tab.showPageError(target, message, showServerPage)
+        if (isActiveTab(tab)) {
+            binding.loadingProgress.visibility = View.GONE
+            if (target.isNotBlank()) binding.urlInput.setText(target)
         }
-        updateNavButtons()
+    }
+
+    internal fun clearChromiumHttpCache(): Boolean {
+        val browser = tabs.firstNotNullOfOrNull { it.chromiumBrowser?.takeUnless { browser -> browser.isClosed() } }
+            ?: return false
+        browser.clearCache()
+        return true
     }
 
     private fun resolveVisiblePageIdentity(view: WebView, url: String) {
@@ -3352,10 +3475,12 @@ open class MainActivity : AppCompatActivity() {
                             exportLocal.launch(title.take(64).replace('/', '_') + ".zip")
                         }
                         2 -> {
-                            val host = Uri.parse(url).host
-                            val records = database.getWebsites().filter { Uri.parse(it.url).host == host }.toMutableList()
-                            if (records.none { it.url == url }) records.add(SavedWebsite(id = -1, title = title, url = url,
-                                iconPath = null, category = "未分类", createdAt = 0))
+                            val records = database.getWebsites().filter { siteKey(it.url) == siteKey(url) }.toMutableList()
+                            val registered = localIndex.all.keys.filter { siteKey(it) == siteKey(url) }
+                            registered.filter { entry -> records.none { it.url == entry } }.forEach { entry ->
+                                records.add(SavedWebsite(id = -1, title = localIndex.getString(entry, title) ?: title, url = entry,
+                                    iconPath = null, category = "未分类", createdAt = 0))
+                            }
                             confirmSiteRemoval(records)
                         }
                     }

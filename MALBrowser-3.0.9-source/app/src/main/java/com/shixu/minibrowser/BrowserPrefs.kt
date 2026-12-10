@@ -67,6 +67,11 @@ object BrowserPrefs {
         prefs(context).edit().putStringSet(KEY_CHROMIUM_MIGRATED_URLS, merged).apply()
     }
 
+    fun removeChromiumMigratedUrls(context: Context, matches: (String) -> Boolean) {
+        val remaining = chromiumMigratedUrls(context).filterNot(matches).toSet()
+        prefs(context).edit().putStringSet(KEY_CHROMIUM_MIGRATED_URLS, remaining).apply()
+    }
+
     fun isChromiumMigratedUrl(context: Context, url: String?): Boolean {
         if (url.isNullOrBlank()) return false
         val targetOrigin = canonicalWebOrigin(url) ?: return false

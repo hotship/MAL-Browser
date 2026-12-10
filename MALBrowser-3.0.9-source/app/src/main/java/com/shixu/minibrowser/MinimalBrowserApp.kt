@@ -58,6 +58,22 @@ class MinimalBrowserApp : Application() {
         return true
     }
 
+    fun closeTabsForRemovedSites(matches: (String) -> Boolean) {
+        activities.filterIsInstance<MainActivity>().forEach { it.closeTabsForRemovedSites(matches) }
+    }
+
+    fun clearChromiumHttpCache(activity: Activity) {
+        if (activities.filterIsInstance<MainActivity>().any { it.clearChromiumHttpCache() }) return
+        val browser = com.cefrium.CefriumBrowser.createWithSurface(activity, CefriumRuntime.persistentProfile())
+        try {
+            browser.clearCache()
+        } finally {
+            Handler(Looper.getMainLooper()).post {
+                if (!browser.isClosed()) browser.close()
+            }
+        }
+    }
+
     fun closeForArchive() {
         closingForArchive = true
         activities.filterIsInstance<MainActivity>().firstOrNull { it !is ShortcutActivity }?.saveArchiveSession()

@@ -25,6 +25,20 @@ internal class LocalSites(private val root: File) {
         hostPattern.matches(Uri.parse(url).host.orEmpty())
     }.getOrDefault(false)
 
+    fun hasEntry(url: String): Boolean = runCatching {
+        val uri = Uri.parse(url)
+        val host = uri.host.orEmpty()
+        if (!hostPattern.matches(host)) return false
+        val id = host.substringBefore('.').removeSuffix("-mal")
+        val base = root.canonicalFile
+        val folder = File(base, id).canonicalFile
+        if (!folder.isDirectory || folder.parentFile != base) return false
+        val relative = uri.path.orEmpty().trim('/')
+        val requested = File(folder, relative).canonicalFile
+        val file = if (requested.isDirectory) File(requested, "index.html").canonicalFile else requested
+        file.isFile && file.path.startsWith(folder.path + File.separator)
+    }.getOrDefault(false)
+
     fun identity(url: String, fallback: String): LocalIdentity.Info? {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return null
         val host = uri.host.orEmpty()

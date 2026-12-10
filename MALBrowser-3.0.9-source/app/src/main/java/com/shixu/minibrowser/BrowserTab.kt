@@ -3,7 +3,10 @@ package com.shixu.minibrowser
 import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
+import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
+import android.widget.LinearLayout
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.webkit.WebSettings
@@ -31,7 +34,6 @@ internal class BrowserTab private constructor(
     companion object {
         fun chromium(activity: Activity): BrowserTab {
             val profile = CefriumRuntime.persistentProfile()
-            LocalSites(activity).registerAllCefrium(profile)
             return BrowserTab(activity, null, CefriumBrowser.createWithSurface(activity, profile))
         }
     }
@@ -43,6 +45,18 @@ internal class BrowserTab private constructor(
     private val appContext = context.applicationContext
     private var chromiumFavicon: Bitmap? = null
     private var pageScrollListener: (() -> Unit)? = null
+    private var pageStatus: View? = null
+    private var loadingUrl: String? = null
+    private var failedUrl: String? = null
+    private var rendererUnresponsive = false
+    var onReturnHome: (() -> Unit)? = null
+    val hasPageError: Boolean get() = failedUrl != null
+
+    private val loadTimeout = Runnable {
+        val target = loadingUrl ?: return@Runnable
+        showPageError(target, "网站没有及时返回页面。")
+        runCatching { stopLoading() }
+    }
 
     init {
         val content = legacy ?: chromiumBrowser!!.getSurfaceContainer()
@@ -67,17 +81,114 @@ internal class BrowserTab private constructor(
     }
 
     fun loadUrl(url: String) {
-        if (legacy != null) {
-            legacy.loadUrl(url)
-            return
+        if (!url.equals("about:blank", true)) pageLoading(url)
+        runCatching {
+            val localSites = LocalSites(appContext)
+            if (localSites.isLocalUrl(url) && !localSites.hasEntry(url)) {
+                showPageError(url, "本地网页入口文件不存在。")
+                return
+            }
+            if (legacy != null) {
+                legacy.loadUrl(url)
+            } else {
+                val browser = chromiumBrowser?.takeUnless { it.isClosed() }
+                    ?: error("浏览器已关闭")
+                if (!localSites.registerCefrium(browser.profile, url)) {
+                    showPageError(url, "本地网页文件不存在或无法打开。")
+                    return
+                }
+                browser.loadUrl(url)
+            }
+        }.onFailure {
+            showPageError(url, "启动网页失败。")
+            android.util.Log.w("MALNavigation", "Could not start main-frame navigation", it)
         }
-        val browser = chromiumBrowser?.takeUnless { it.isClosed() } ?: return
-        if (!LocalSites(appContext).registerCefrium(browser.profile, url)) {
-            android.widget.Toast.makeText(appContext, "本地网页文件不存在或无法注册，已阻止打开。", android.widget.Toast.LENGTH_LONG).show()
-            return
-        }
-        browser.loadUrl(url)
     }
+
+    fun pageLoading(url: String) {
+        if (url.isBlank() || url == "about:blank" || loadingUrl == url) return
+        removeCallbacks(loadTimeout)
+        val firstPage = this.url.isNullOrBlank() || pageStatus != null || title.isNullOrBlank()
+        loadingUrl = url
+        failedUrl = null
+        rendererUnresponsive = false
+        if (firstPage) showPageStatus("正在打开网页…", null, null)
+        else clearPageStatus()
+        postDelayed(loadTimeout, 30_000)
+    }
+
+    fun pageAvailable() {
+        if (failedUrl != null || rendererUnresponsive) return
+        loadingUrl = null
+        removeCallbacks(loadTimeout)
+        clearPageStatus()
+    }
+
+    fun showPageError(url: String, message: String, showServerPage: Boolean = false) {
+        removeCallbacks(loadTimeout)
+        loadingUrl = null
+        rendererUnresponsive = false
+        failedUrl = url
+        showPageStatus("无法打开网页", message, { loadUrl(url) },
+            if (showServerPage) {
+                { failedUrl = null; clearPageStatus() }
+            } else null)
+    }
+
+    fun rendererUnresponsive() {
+        if (hasPageError || rendererUnresponsive) return
+        rendererUnresponsive = true
+        removeCallbacks(loadTimeout)
+        val target = loadingUrl ?: url.orEmpty()
+        showPageStatus("网页暂未响应", "网页仍在运行，你可以等待恢复或重新打开。", {
+            if (target.isNotBlank()) {
+                loadingUrl = null
+                loadUrl(target)
+            }
+        })
+    }
+
+    fun rendererResponsive() {
+        if (!rendererUnresponsive) return
+        rendererUnresponsive = false
+        if (loadingUrl != null) postDelayed(loadTimeout, 30_000)
+        clearPageStatus()
+    }
+
+    private fun showPageStatus(
+        title: String,
+        message: String?,
+        retry: (() -> Unit)?,
+        showServerPage: (() -> Unit)? = null
+    ) {
+        clearPageStatus()
+        val ui = MalUi(context)
+        val panel = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(28), ui.dp(24), ui.dp(28), ui.dp(24))
+            setBackgroundColor(androidx.core.content.ContextCompat.getColor(context, R.color.surface))
+            isClickable = true
+            addView(ui.label(title, 19, true).apply { gravity = Gravity.CENTER })
+            if (message != null) addView(ui.label(message, 14).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, ui.dp(8), 0, ui.dp(16))
+            })
+            if (retry != null) addView(ui.action("重新打开").apply { setOnClickListener { retry() } })
+            if (showServerPage != null) addView(ui.action("查看网站返回的内容").apply {
+                setOnClickListener { showServerPage() }
+            })
+            addView(ui.action("返回首页").apply { setOnClickListener { onReturnHome?.invoke() } })
+        }
+        pageStatus = panel
+        addView(panel, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun clearPageStatus() {
+        pageStatus?.let(::removeView)
+        pageStatus = null
+    }
+
     fun goBack() {
         if (canGoBack()) legacy?.goBack() ?: chromiumBrowser?.goBack()
     }
@@ -85,7 +196,8 @@ internal class BrowserTab private constructor(
         if (canGoForward()) legacy?.goForward() ?: chromiumBrowser?.goForward()
     }
     fun reload() {
-        legacy?.reload() ?: chromiumBrowser?.takeUnless { it.isClosed() }?.reload()
+        failedUrl?.takeIf(String::isNotBlank)?.let { loadUrl(it); return }
+        if (legacy != null) legacy.reload() else chromiumBrowser?.takeUnless { it.isClosed() }?.reload()
     }
     fun stopLoading() {
         legacy?.stopLoading() ?: chromiumBrowser?.takeUnless { it.isClosed() }?.stopLoading()
@@ -173,11 +285,16 @@ internal class BrowserTab private constructor(
         legacy?.removeJavascriptInterface(name)
     }
 
-    fun destroy() {
+    fun destroy(rendererGone: Boolean = false) {
+        removeCallbacks(loadTimeout)
+        clearPageStatus()
+        onReturnHome = null
         if (legacy != null) {
-            legacy.stopLoading()
-            legacy.webChromeClient = null
-            legacy.webViewClient = WebViewClient()
+            if (!rendererGone) {
+                legacy.stopLoading()
+                legacy.webChromeClient = null
+                legacy.webViewClient = WebViewClient()
+            }
             legacy.destroy()
         } else {
             val browser = chromiumBrowser ?: return

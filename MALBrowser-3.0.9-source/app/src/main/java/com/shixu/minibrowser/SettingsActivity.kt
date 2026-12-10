@@ -133,12 +133,24 @@ class SettingsActivity : AppCompatActivity() {
             MalDialog(this).setTitle("清理临时缓存？")
                 .setMessage("统计值为可识别的网页资源缓存及超过 24 小时的拍照临时文件，部分内核未提供完整大小。清理后释放空间以实际结果为准。下次打开网页可能需要联网。保留登录 Cookie、网站存档、设备绑定记录和导入文件。")
                 .setNegativeButton("取消", null).setPositiveButton("清理缓存") { _, _ ->
-                    val cacheView = android.webkit.WebView(this)
-                    try {
-                        cacheView.clearCache(true)
-                        cache.postDelayed({ if (!isDestroyed) measureCache(true) }, 400)
-                        Toast.makeText(this, "已请求清理网页资源缓存", Toast.LENGTH_SHORT).show()
-                    } finally { cacheView.destroy() }
+                    val webViewCache = runCatching {
+                        val cacheView = android.webkit.WebView(this)
+                        try {
+                            cacheView.clearCache(true)
+                        } finally {
+                            cacheView.destroy()
+                        }
+                    }
+                    val chromiumCache = runCatching {
+                        (application as MinimalBrowserApp).clearChromiumHttpCache(this)
+                    }
+                    cache.postDelayed({ if (!isDestroyed) measureCache(true) }, 400)
+                    val message = if (webViewCache.isSuccess && chromiumCache.isSuccess) {
+                        "已请求清理两个内核的网页资源缓存"
+                    } else {
+                        "部分内核无法清理网页资源缓存"
+                    }
+                    Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
                 }.show()
         }
         binding.backButton.setOnClickListener { finish() }
