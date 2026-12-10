@@ -774,7 +774,7 @@ object SiteIdentityHelper {
         return Regex("\\.svg(?:[?#].*)?$", RegexOption.IGNORE_CASE).containsMatchIn(url)
     }
 
-    private fun isLocalPageAsset(url: String) {
+    private fun isLocalPageAsset(url: String): Boolean {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
         val host = uri.host.orEmpty().lowercase()
         return uri.scheme.equals("file", true) ||
