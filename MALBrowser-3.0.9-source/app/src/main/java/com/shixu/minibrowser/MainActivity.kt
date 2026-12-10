@@ -937,7 +937,7 @@ open class MainActivity : AppCompatActivity() {
                     if (bitmap != null) {
                         persistChromiumIdentity(
                             tab, browser, pageUrl, bitmap, urls.firstOrNull(),
-                            "chromium_favicon", if (localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true)) 100 else 80,
+                            "chromium_favicon", if (localSites.isLocalUrl(pageUrl) || pageUrl.startsWith("file:", true)) 85 else 80,
                             browser.title
                         )
                     }
@@ -3051,15 +3051,22 @@ open class MainActivity : AppCompatActivity() {
     private fun decodeLocalIdentity(info: LocalIdentity.Info?): Bitmap? {
         if (info == null) return null
         for (candidate in info.iconCandidates) {
+            // SVG (especially <text>/emoji SVGs) must be rasterized by Chromium, not
+            // AndroidSVG. A non-null but visually wrong AndroidSVG bitmap would otherwise
+            // stop the real browser renderer from ever being tried after the page opens.
             val bitmap = candidate.file?.let { file ->
                 runCatching {
                     file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }?.let {
-                        decodeIconSampled(it, 192, 192)
-                            ?: SiteIdentityHelper.decodeSvgFile(it)
-                            ?: if (it.extension.equals("ico", true)) SiteIdentityHelper.decodeIcoFile(it) else null
+                        when {
+                            it.extension.equals("svg", true) -> null
+                            it.extension.equals("ico", true) -> SiteIdentityHelper.decodeIcoFile(it)
+                            else -> decodeIconSampled(it, 192, 192)
+                        }
                     }
                 }.getOrNull()
-            } ?: candidate.dataUri?.let { runCatching { SiteIdentityHelper.decodeDataUrl(it) }.getOrNull() }
+            } ?: candidate.dataUri?.takeUnless {
+                it.substringBefore(',').contains("image/svg", true)
+            }?.let { runCatching { SiteIdentityHelper.decodeDataUrl(it) }.getOrNull() }
             if (bitmap != null) return bitmap
         }
         return null
@@ -3067,7 +3074,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun localIdentityIconUrls(url: String, info: LocalIdentity.Info?): List<String> =
         info?.iconCandidates.orEmpty().mapNotNull { candidate ->
-            candidate.dataUri ?: candidate.file?.let { file ->
+            candidate.dataUri ?: candidate.remoteUrl ?: candidate.file?.let { file ->
                 localSites.assetUrl(url, file)
                     ?: if (url.startsWith("file:", true)) Uri.fromFile(file).toString() else null
             }
@@ -3263,6 +3270,7 @@ open class MainActivity : AppCompatActivity() {
                     val info = identity.info
                     val firstIcon = info?.iconCandidates?.firstOrNull()
                     val iconReference = firstIcon?.dataUri
+                        ?: firstIcon?.remoteUrl
                         ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
                     siteMetadataRepository.record(
                         url,
