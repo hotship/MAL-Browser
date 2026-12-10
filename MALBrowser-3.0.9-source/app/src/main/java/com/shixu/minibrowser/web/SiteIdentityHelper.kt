@@ -339,25 +339,80 @@ object SiteIdentityHelper {
             return
         }
         val delivered = AtomicBoolean(false)
-        fun finish(bitmap: Bitmap?) {
+        fun finish(bitmap: Bitmap?, terminal: Boolean = false) {
             if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
                 if (delivered.compareAndSet(false, true)) onResult(bitmap)
-            } else if (browser.isClosed() || browser.url != pageUrl) {
+            } else if (terminal || browser.isClosed() || browser.url != pageUrl) {
                 if (delivered.compareAndSet(false, true)) onResult(null)
             }
         }
+
+        val chromiumRasterCandidates = candidates.filter { candidate ->
+            candidate.startsWith("data:", true) ||
+                isLocalPageAsset(candidate) ||
+                (isSvgCandidate(candidate) && !isRemoteHttpUrl(candidate))
+        }
+        val nativeRemoteCandidates = candidates.filter {
+            isRemoteHttpUrl(it) && !isSvgCandidate(it)
+        }
+
+        fun finishAfterImageLoaders() {
+            if (browser.isClosed() || browser.url != pageUrl) {
+                finish(null, terminal = true)
+                return
+            }
+            if (nativeRemoteCandidates.isNotEmpty()) {
+                fetchBestBitmapAsync(
+                    nativeRemoteCandidates,
+                    userAgent = null,
+                    referer = pageUrl
+                ) { bitmap ->
+                    if (bitmap != null) {
+                        finish(bitmap)
+                    } else if (chromiumRasterCandidates.isNotEmpty()) {
+                        rasterizeChromiumCandidates(browser, pageUrl, chromiumRasterCandidates) {
+                            finish(it, terminal = true)
+                        }
+                    } else {
+                        finish(null, terminal = true)
+                    }
+                }
+            } else if (chromiumRasterCandidates.isNotEmpty()) {
+                rasterizeChromiumCandidates(browser, pageUrl, chromiumRasterCandidates) {
+                    finish(it, terminal = true)
+                }
+            } else {
+                finish(null, terminal = true)
+            }
+        }
+
         var index = 0
         fun tryNext() {
             if (delivered.get()) return
             if (browser.isClosed() || browser.url != pageUrl) {
-                finish(null)
+                finish(null, terminal = true)
                 return
             }
             if (index >= candidates.size) {
-                rasterizeChromiumCandidates(browser, pageUrl, candidates) { finish(it) }
+                finishAfterImageLoaders()
                 return
             }
             val candidate = candidates[index++]
+
+            if (isSvgDataUri(candidate)) {
+                // Chromium understands SVG text/font fallback and emoji; AndroidSVG does not
+                // reliably render those glyphs. Try the actual browser canvas first.
+                rasterizeChromiumCandidates(browser, pageUrl, listOf(candidate)) { bitmap ->
+                    if (bitmap != null) {
+                        finish(bitmap)
+                    } else {
+                        val fallback = decodeDataUrl(candidate)
+                        if (fallback != null) finish(fallback) else tryNext()
+                    }
+                }
+                return
+            }
+
             if (candidate.startsWith("data:image/", true)) {
                 val decoded = decodeDataUrl(candidate)
                 if (decoded != null) {
@@ -484,8 +539,11 @@ object SiteIdentityHelper {
             }
         }
 
+        // Inline SVGs can contain <text> and emoji. Let the page's Chromium renderer
+        // rasterize them instead of accepting AndroidSVG's possibly incomplete text output.
+        val nativeCandidates = candidates.filterNot(::isSvgDataUri)
         fetchBestBitmapAsync(
-            urls = candidates,
+            urls = nativeCandidates,
             userAgent = runCatching { webView.settings.userAgentString }.getOrNull(),
             referer = referer
         ) { finish(it) }
@@ -700,12 +758,23 @@ object SiteIdentityHelper {
     }
 
 
+    private fun isSvgDataUri(url: String): Boolean =
+        url.startsWith("data:", true) &&
+            url.substringBefore(',').contains("image/svg", true)
+
+    private fun isRemoteHttpUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val host = uri.host.orEmpty().lowercase()
+        return (uri.scheme.equals("http", true) || uri.scheme.equals("https", true)) &&
+            host.isNotBlank() && !host.endsWith(".mal.invalid") && !host.endsWith("-mal.invalid")
+    }
+
     private fun isSvgCandidate(url: String): Boolean {
-        if (url.startsWith("data:image/svg", ignoreCase = true)) return true
+        if (isSvgDataUri(url)) return true
         return Regex("\\.svg(?:[?#].*)?$", RegexOption.IGNORE_CASE).containsMatchIn(url)
     }
 
-    private fun isLocalPageAsset(url: String): Boolean {
+    private fun isLocalPageAsset(url: String) {
         val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
         val host = uri.host.orEmpty().lowercase()
         return uri.scheme.equals("file", true) ||
