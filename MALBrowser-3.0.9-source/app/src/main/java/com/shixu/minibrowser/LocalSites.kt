@@ -178,8 +178,11 @@ internal class LocalSites(private val root: File) {
 
                 val entries = collectHtmlEntries(folder)
                 require(entries.isNotEmpty()) { "没有找到 HTML 入口" }
-                Log.i("MALLocalSite", "Import staged: id=" + folder.name +
-                    ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
+                // Android's Log methods are not mocked in local JVM unit tests.
+                runCatching {
+                    Log.i("MALLocalSite", "Import staged: id=" + folder.name +
+                        ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
+                }
                 return Imported(folder, entries)
             } catch (error: Exception) {
                 folder.deleteRecursively()
@@ -246,8 +249,11 @@ internal class LocalSites(private val root: File) {
             }
             val entries = collectHtmlEntries(folder)
             require(entries.isNotEmpty()) { "所选文件夹中没有找到 HTML 入口，请选择网站根目录" }
-            Log.i("MALLocalSite", "Directory import staged: id=" + folder.name +
-                ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
+            // Keep diagnostics best-effort so import logic remains JVM-testable.
+            runCatching {
+                Log.i("MALLocalSite", "Directory import staged: id=" + folder.name +
+                    ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
+            }
             return Imported(folder, entries)
         } catch (error: Exception) {
             folder.deleteRecursively()
@@ -474,7 +480,9 @@ internal class LocalSites(private val root: File) {
                 else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
             }
             val size = file.length()
-            Log.v("MALLocalSite", request.method + " /" + relative + " -> 200 (" + mime + ", " + size + " bytes)")
+            runCatching {
+                Log.v("MALLocalSite", request.method + " /" + relative + " -> 200 (" + mime + ", " + size + " bytes)")
+            }
             val rangeHeader = runCatching { request.getHeader("Range") }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: runCatching {
                     request.headers?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
@@ -532,7 +540,7 @@ internal class LocalSites(private val root: File) {
         }
 
         private fun notFound(reason: String = "not found"): CefriumContentResponse {
-            Log.w("MALLocalSite", "404 " + reason)
+            runCatching { Log.w("MALLocalSite", "404 " + reason) }
             return CefriumContentResponse("text/plain", ByteArrayInputStream(ByteArray(0)))
                 .setStatus(404, "Not Found")
                 .setCharset("utf-8")
