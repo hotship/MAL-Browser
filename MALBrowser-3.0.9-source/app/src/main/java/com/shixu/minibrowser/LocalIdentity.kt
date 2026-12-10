@@ -13,6 +13,7 @@ internal object LocalIdentity {
     data class IconCandidate(
         val file: File? = null,
         val dataUri: String? = null,
+        val remoteUrl: String? = null,
         val source: String,
         val quality: Int
     )
@@ -213,6 +214,58 @@ internal object LocalIdentity {
         }.getOrDefault(default)
     }
 
+    private fun decodeDataUriBytes(value: String): ByteArray? = runCatching {
+        val comma = value.indexOf(',')
+        require(value.startsWith("data:", true) && comma > 0)
+        val header = value.substring(0, comma).lowercase()
+        val body = value.substring(comma + 1)
+        if (header.contains(";base64")) {
+            java.util.Base64.getMimeDecoder().decode(body)
+        } else {
+            val output = java.io.ByteArrayOutputStream(body.length)
+            var index = 0
+            while (index < body.length) {
+                if (body[index] == '%') {
+                    require(index + 2 < body.length) { "Invalid data URI escape" }
+                    val high = Character.digit(body[index + 1], 16)
+                    val low = Character.digit(body[index + 2], 16)
+                    require(high >= 0 && low >= 0) { "Invalid data URI escape" }
+                    output.write((high shl 4) or low)
+                    index += 3
+                } else {
+                    val codePoint = body.codePointAt(index)
+                    output.write(String(Character.toChars(codePoint)).toByteArray(Charsets.UTF_8))
+                    index += Character.charCount(codePoint)
+                }
+            }
+            output.toByteArray()
+        }
+    }.getOrNull()
+
+    private fun decodeDataUriManifest(value: String): String? {
+        if (value.length > 512 * 1024) return null
+        val comma = value.indexOf(',')
+        if (comma <= 0) return null
+        val header = value.substring(0, comma).lowercase()
+        if (!header.startsWith("data:application/json") &&
+            !header.startsWith("data:application/manifest+json") &&
+            !header.startsWith("data:text/json")
+        ) return null
+        return decodeDataUriBytes(value)?.toString(Charsets.UTF_8)
+    }
+
+    private fun normalizeRemoteUrl(value: String): String? = runCatching {
+        val parsed = URI(value.trim())
+        val resolved = if (parsed.scheme == null && parsed.rawAuthority != null) {
+            URI("https:" + value.trim())
+        } else {
+            parsed
+        }
+        if (!resolved.scheme.equals("https", true) && !resolved.scheme.equals("http", true)) return null
+        if (resolved.host.isNullOrBlank() || resolved.rawUserInfo != null) return null
+        resolved.normalize().toASCIIString()
+    }.getOrNull()
+
     private fun decodeEntities(value: String): String {
         var result = value
             .replace("&amp;", "&", true)
@@ -240,7 +293,9 @@ internal object LocalIdentity {
         val html = File(root, entry).canonicalFile
         require(html.isFile && inside(root, html)) { "本地网页入口不在网站目录内" }
 
-        val bytes = readPrefix(html, 512 * 1024)
+        // Large single-file apps may place substantial inline JS/CSS inside <head>.
+        // Read enough of the document to reach the real closing tag before parsing metadata.
+        val bytes = readPrefix(html, 2 * 1024 * 1024)
         val declaredCharset = charsetRegex.find(
             String(bytes, 0, minOf(4096, bytes.size), Charsets.ISO_8859_1)
         )?.groupValues?.get(1)
@@ -250,7 +305,8 @@ internal object LocalIdentity {
             else -> runCatching { Charset.forName(declaredCharset ?: "UTF-8") }.getOrDefault(Charsets.UTF_8)
         }
         val document = String(bytes, charset)
-        val head = document.substringBefore("</head>", document)
+        val headEnd = document.indexOf("</head>", ignoreCase = true)
+        val head = if (headEnd >= 0) document.substring(0, headEnd) else document
         val allowedHosts = localHosts(root)
         val tagMatches = collectHeadTags(head)
 
@@ -273,7 +329,9 @@ internal object LocalIdentity {
 
         val files = linkedMapOf<String, IconEntry>()
         val dataIcons = linkedMapOf<String, IconEntry>()
+        val remoteIcons = linkedMapOf<String, IconEntry>()
         var manifestFile: File? = null
+        var inlineManifestJson: String? = null
 
         fun addIcon(reference: String, baseDirectory: File, quality: Int, source: String) {
             val value = reference.trim()
@@ -287,12 +345,24 @@ internal object LocalIdentity {
                 }
                 return
             }
-            val file = resolveFile(root, baseDirectory, value, allowedHosts) ?: return
-            val key = file.canonicalPath
-            val candidate = IconCandidate(file = file, source = source, quality = quality)
-            val previous = files[key]
+            val file = resolveFile(root, baseDirectory, value, allowedHosts)
+            if (file != null) {
+                val key = file.canonicalPath
+                val candidate = IconCandidate(file = file, source = source, quality = quality)
+                val previous = files[key]
+                if (previous == null || quality > previous.candidate.quality) {
+                    files[key] = IconEntry(candidate, key)
+                }
+                return
+            }
+
+            // A PWA manifest may point to a CDN-hosted icon. Keep the declared URL so
+            // Chromium (or the native image loader) can fetch it after the local page opens.
+            val remoteUrl = normalizeRemoteUrl(value) ?: return
+            val candidate = IconCandidate(remoteUrl = remoteUrl, source = source, quality = quality)
+            val previous = remoteIcons[remoteUrl]
             if (previous == null || quality > previous.candidate.quality) {
-                files[key] = IconEntry(candidate, key)
+                remoteIcons[remoteUrl] = IconEntry(candidate, remoteUrl)
             }
         }
 
@@ -301,8 +371,12 @@ internal object LocalIdentity {
             val rel = values["rel"].orEmpty().lowercase().split(Regex("\\s+")).filter(String::isNotBlank)
             val href = values["href"]?.takeIf(String::isNotBlank) ?: continue
             if (rel.any { it == "manifest" }) {
-                if (manifestFile == null) {
-                    manifestFile = resolveFile(root, htmlBaseDirectory, href, allowedHosts)
+                if (manifestFile == null && inlineManifestJson == null) {
+                    if (href.startsWith("data:", true)) {
+                        inlineManifestJson = decodeDataUriManifest(href)
+                    } else {
+                        manifestFile = resolveFile(root, htmlBaseDirectory, href, allowedHosts)
+                    }
                 }
                 continue
             }
@@ -329,7 +403,7 @@ internal object LocalIdentity {
             }
         }
 
-        if (manifestFile == null) {
+        if (manifestFile == null && inlineManifestJson == null) {
             // Re-scan manifest links with a separate attribute parser; do not rely on the
             // favicon tag parser to discover PWA metadata in older/exported HTML.
             val manifestHref = Regex("""(?is)<link\b[^>]*>""").findAll(head).mapNotNull { match ->
@@ -341,7 +415,10 @@ internal object LocalIdentity {
                 href?.takeIf { it.isNotBlank() && rel.split(Regex("\\s+")).contains("manifest") }
             }.firstOrNull()
             if (!manifestHref.isNullOrBlank()) {
-                manifestFile = resolveFile(root, htmlBaseDirectory, manifestHref, allowedHosts)
+                if (manifestHref.startsWith("data:", true)) {
+                    inlineManifestJson = decodeDataUriManifest(manifestHref)
+                } else {
+                    manifestFile = resolveFile(root, htmlBaseDirectory, manifestHref, allowedHosts)
                     ?: runCatching {
                         val uri = parseUri(manifestHref) ?: return@runCatching null
                         val path = uri.path.orEmpty()
@@ -356,6 +433,7 @@ internal object LocalIdentity {
                         }.canonicalFile
                         candidate.takeIf { it.isFile && inside(root, it) }
                     }.getOrNull()
+                }
             }
         }
 
@@ -363,9 +441,12 @@ internal object LocalIdentity {
         var manifestShortName = ""
         var manifestStartUrl: String? = null
         var manifestScope: String? = null
-        manifestFile?.takeIf { it.length() <= 512 * 1024 }?.let { manifest ->
+        val manifestText = inlineManifestJson ?: manifestFile
+            ?.takeIf { it.length() <= 512 * 1024 }
+            ?.let { String(readPrefix(it, 512 * 1024), Charsets.UTF_8) }
+        manifestText?.let { rawManifest ->
             runCatching {
-                val json = JSONObject(String(readPrefix(manifest, 512 * 1024), Charsets.UTF_8))
+                val json = JSONObject(rawManifest)
                 manifestName = json.optString("name").trim()
                 manifestShortName = json.optString("short_name").trim()
                 manifestStartUrl = json.optString("start_url").trim().takeIf(String::isNotBlank)
@@ -405,14 +486,20 @@ internal object LocalIdentity {
             addIcon(name, root, 1_000 - index, "fallback_file")
         }
 
-        val candidates = (files.values + dataIcons.values)
+        val candidates = (files.values + dataIcons.values + remoteIcons.values)
             .sortedByDescending { it.candidate.quality }
             .map { it.candidate }
 
         val shortName = decodeEntities(manifestShortName).trim()
         val name = decodeEntities(manifestName).trim()
-        val title = decodeEntities(titleFromHtml).trim().ifBlank {
-            shortName.ifBlank { name.ifBlank { decodeEntities(appName).trim().ifBlank { fallback } } }
+        // Imported standalone/fullscreen PWAs should use their manifest app label
+        // rather than a page-specific <title> such as "App · iPhone".
+        val title = shortName.ifBlank {
+            name.ifBlank {
+                decodeEntities(appName).trim().ifBlank {
+                    decodeEntities(titleFromHtml).trim().ifBlank { fallback }
+                }
+            }
         }.take(160)
 
         return Info(
