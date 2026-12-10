@@ -437,6 +437,14 @@ object SiteIdentityHelper {
                 finished = true;
                 window[key] = value || '';
               }
+              function normalizeImageUrl(value) {
+                if (!/^data:image\\/svg\\+xml/i.test(value)) return value;
+                var comma = value.indexOf(',');
+                if (comma < 0 || /;base64/i.test(value.slice(0,comma))) return value;
+                var body = value.slice(comma + 1);
+                try { body = decodeURIComponent(body.replace(/%(?![0-9a-f]{2})/ig, '%25')); } catch(error) {}
+                return value.slice(0,comma + 1) + encodeURIComponent(body);
+              }
               function tryAt(index) {
                 if (index >= urls.length) { done(''); return; }
                 var image = new Image();
@@ -468,7 +476,7 @@ object SiteIdentityHelper {
                   }
                 };
                 image.onerror = function(){ cleanup(); tryAt(index + 1); };
-                image.src = urls[index];
+                image.src = normalizeImageUrl(urls[index]);
               }
               tryAt(0);
             })();
@@ -574,6 +582,14 @@ object SiteIdentityHelper {
               window[$resultKey] = null;
               var finished = false;
               function done(value){ if (finished) return; finished = true; window[$resultKey] = value || ''; }
+              function normalizeImageUrl(value){
+                if (!/^data:image\\/svg\\+xml/i.test(value)) return value;
+                var comma = value.indexOf(',');
+                if (comma < 0 || /;base64/i.test(value.slice(0,comma))) return value;
+                var body = value.slice(comma + 1);
+                try { body = decodeURIComponent(body.replace(/%(?![0-9a-f]{2})/ig, '%25')); } catch(e) {}
+                return value.slice(0,comma + 1) + encodeURIComponent(body);
+              }
               function tryAt(index){
                 if (index >= urls.length) { done(''); return; }
                 var img = new Image();
@@ -601,7 +617,7 @@ object SiteIdentityHelper {
                   var target = new URL(urls[index], document.baseURI);
                   if (target.protocol !== 'data:' && target.origin !== location.origin) img.crossOrigin = 'anonymous';
                 } catch(e) {}
-                img.src = urls[index];
+                img.src = normalizeImageUrl(urls[index]);
               }
               tryAt(0);
             })();
