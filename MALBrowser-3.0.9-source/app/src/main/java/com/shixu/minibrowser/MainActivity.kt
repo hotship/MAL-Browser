@@ -3355,9 +3355,9 @@ open class MainActivity : AppCompatActivity() {
 
     private fun localMenu() {
         val urls = localIndex.all.keys.sortedBy { localIndex.getString(it, "") }
-        val labels = listOf("导入 HTML 或 ZIP") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
+        val labels = listOf("导入本地网页") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
         MalDialog(this).setTitle("本地网页").setItems(labels.toTypedArray()) { _, i ->
-            if (i == 0) importPicker.launch(arrayOf("*/*"))
+            if (i == 0) showLocalImportOptions()
             else {
                 val url = urls[i - 1]
                 val title = localIndex.getString(url, "本地网页").orEmpty()
