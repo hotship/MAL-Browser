@@ -13,7 +13,6 @@ import android.os.Looper
 import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import com.cefrium.CefriumBrowser
 import com.caverock.androidsvg.SVG
 import org.json.JSONArray
@@ -380,8 +379,15 @@ object SiteIdentityHelper {
             val candidate = candidates[index++]
 
             if (isSvgDataUri(candidate)) {
-                rasterizeInlineSvg(browser.getSurfaceContainer().context, candidate) { bitmap ->
-                    if (bitmap != null) finish(bitmap) else tryNext()
+                // Chromium understands SVG text/font fallback and emoji; AndroidSVG does not
+                // reliably render those glyphs. Try the actual browser canvas first.
+                rasterizeChromiumCandidates(browser, pageUrl, listOf(candidate)) { bitmap ->
+                    if (bitmap != null) {
+                        finish(bitmap)
+                    } else {
+                        val fallback = decodeDataUrl(candidate)
+                        if (fallback != null) finish(fallback) else tryNext()
+                    }
                 }
                 return
             }
@@ -520,23 +526,6 @@ object SiteIdentityHelper {
         onResult: (Bitmap?) -> Unit
     ) {
         val candidates = urls.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(16)
-        val inlineSvg = candidates.firstOrNull()?.takeIf(::isSvgDataUri)
-        if (inlineSvg != null) {
-            rasterizeInlineSvg(webView.context, inlineSvg) { bitmap ->
-                if (bitmap != null) onResult(bitmap)
-                else fetchPageIconCandidates(webView, candidates.drop(1), referer, onResult)
-            }
-        } else {
-            fetchPageIconCandidates(webView, candidates, referer, onResult)
-        }
-    }
-
-    private fun fetchPageIconCandidates(
-        webView: WebView,
-        candidates: List<String>,
-        referer: String?,
-        onResult: (Bitmap?) -> Unit
-    ) {
         // Local-site URLs are intentionally not fetched with HttpURLConnection. Rasterize
         // them inside the page origin instead, including PNG/JPEG/WebP/ICO as well as SVG.
         val pageRasterCandidates = candidates.filter {
@@ -587,57 +576,7 @@ object SiteIdentityHelper {
         }.start()
     }
 
-    /**
-     * Decode an embedded SVG as an image in a blank document. This supports browser font and
-     * emoji rendering before the imported site opens or runs its own scripts.
-     */
-    @android.annotation.SuppressLint("SetJavaScriptEnabled")
-    internal fun rasterizeInlineSvg(context: Context, url: String, onResult: (Bitmap?) -> Unit) {
-        if (!isSvgDataUri(url) || url.length > 512_000) {
-            onResult(null)
-            return
-        }
-        val web = runCatching { WebView(context.applicationContext) }.getOrNull()
-        if (web == null) {
-            onResult(null)
-            return
-        }
-        val handler = Handler(Looper.getMainLooper())
-        var finished = false
-        fun finish(bitmap: Bitmap?) {
-            if (finished) return
-            finished = true
-            handler.removeCallbacksAndMessages(null)
-            handler.post {
-                runCatching { web.destroy() }
-                onResult(bitmap)
-            }
-        }
-
-        runCatching {
-            web.settings.apply {
-                javaScriptEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                blockNetworkLoads = true
-            }
-            web.webViewClient = object : WebViewClient() {
-                override fun onPageFinished(view: WebView, pageUrl: String?) {
-                    if (finished) return
-                    rasterizePageImageCandidates(view, listOf(url), isCancelled = { finished }) { finish(it) }
-                }
-            }
-            handler.postDelayed({ finish(null) }, 4_000L)
-            web.loadDataWithBaseURL(null, "<!doctype html><meta charset=utf-8>", "text/html", "UTF-8", null)
-        }.onFailure { finish(null) }
-    }
-
-    private fun rasterizePageImageCandidates(
-        webView: WebView,
-        urls: List<String>,
-        isCancelled: () -> Boolean = { false },
-        onResult: (Bitmap?) -> Unit
-    ) {
+    private fun rasterizePageImageCandidates(webView: WebView, urls: List<String>, onResult: (Bitmap?) -> Unit) {
         if (urls.isEmpty()) {
             onResult(null)
             return
@@ -693,7 +632,6 @@ object SiteIdentityHelper {
         """.trimIndent()
         val handler = Handler(Looper.getMainLooper())
         fun collect(remaining: Int) {
-            if (isCancelled()) return
             if (remaining <= 0 || webView.url != page) { onResult(null); return }
             val read = "(function(){var v=window[$resultKey];if(typeof v==='string')delete window[$resultKey];return v;})()"
             webView.evaluateJavascript(read) { raw ->
@@ -833,7 +771,7 @@ object SiteIdentityHelper {
     }
 
 
-    internal fun isSvgDataUri(url: String): Boolean =
+    private fun isSvgDataUri(url: String): Boolean =
         url.startsWith("data:", true) &&
             url.substringBefore(',').contains("image/svg", true)
 

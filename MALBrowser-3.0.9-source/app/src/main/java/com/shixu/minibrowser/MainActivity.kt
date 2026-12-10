@@ -2749,11 +2749,9 @@ open class MainActivity : AppCompatActivity() {
     }
     private val localIndex by lazy { getSharedPreferences("local_site_entries", MODE_PRIVATE) }
     private val importWorker = Executors.newSingleThreadExecutor()
-    private val importHtmlPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) importDocument(uri, LocalSites.ImportMode.HTML)
-    }
-    private val importZipPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) importDocument(uri, LocalSites.ImportMode.ZIP)
+    private var pendingImportMode = LocalSites.ImportMode.AUTO
+    private val importPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) importDocument(uri, pendingImportMode)
     }
     private val importDirectoryPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) importDirectory(uri)
@@ -2762,13 +2760,17 @@ open class MainActivity : AppCompatActivity() {
     private fun showLocalImportOptions() {
         MalDialog(this)
             .setTitle("导入本地网页")
-            .setMessage("有 JS、CSS 等配套文件时，请选整个 ZIP 或已解压的网站文件夹。ZIP 里的入口 HTML 在 MAL 导入后选。")
-            .setItems(arrayOf("单个 HTML 文件", "导入整个 ZIP 网站", "已解压的网站文件夹")) { _, which ->
+            .setMessage("单个 HTML 只导入当前页面；ZIP 和文件夹会完整导入其中的 HTML、JS、CSS、图片、字体及目录结构。")
+            .setItems(arrayOf("单个 HTML 文件", "ZIP 完整网站", "已解压的网站文件夹")) { _, which ->
                 when (which) {
-                    0 -> importHtmlPicker.launch(arrayOf("text/html", "application/xhtml+xml", "application/octet-stream"))
-                    1 -> importZipPicker.launch(
-                        arrayOf("application/zip", "application/x-zip-compressed", "application/x-zip", "application/octet-stream")
-                    )
+                    0 -> {
+                        pendingImportMode = LocalSites.ImportMode.HTML
+                        importPicker.launch(arrayOf("text/html", "application/xhtml+xml", "application/octet-stream"))
+                    }
+                    1 -> {
+                        pendingImportMode = LocalSites.ImportMode.ZIP
+                        importPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                    }
                     2 -> importDirectoryPicker.launch(null)
                 }
             }
@@ -2813,7 +2815,7 @@ open class MainActivity : AppCompatActivity() {
                         discardImport(site)
                         return@onSuccess
                     }
-                    completeImportedSite(site, name, category, chooseZipEntry = mode == LocalSites.ImportMode.ZIP)
+                    completeImportedSite(site, name, category)
                 }.onFailure {
                     if (!isDestroyed && !cancelled.get()) {
                         Toast.makeText(this, "导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
@@ -2902,13 +2904,15 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun completeImportedSite(
-        site: LocalSites.Imported,
-        name: String,
-        category: String,
-        chooseZipEntry: Boolean = false
-    ) {
-        val entry = site.defaultEntry(chooseZipEntry)
+    private fun completeImportedSite(site: LocalSites.Imported, name: String, category: String) {
+        val rootIndex = site.entries.firstOrNull {
+            '/' !in it && (it.equals("index.html", true) || it.equals("index.htm", true))
+        }
+        val nestedIndex = site.entries.filter {
+            val fileName = it.substringAfterLast('/')
+            fileName.equals("index.html", true) || fileName.equals("index.htm", true)
+        }
+        val entry = rootIndex ?: nestedIndex.singleOrNull() ?: site.entries.singleOrNull()
         if (entry != null) {
             finishImport(site, entry, name, category)
         } else {
@@ -2916,7 +2920,6 @@ open class MainActivity : AppCompatActivity() {
                 .setItems(site.entries.toTypedArray()) { _, index ->
                     finishImport(site, site.entries[index], name, category)
                 }
-                .setNegativeButton("取消") { _, _ -> discardImport(site) }
                 .setOnCancelListener { discardImport(site) }
                 .show()
         }
@@ -3176,7 +3179,7 @@ open class MainActivity : AppCompatActivity() {
             SiteIdentityHelper.requestPageMeta(web, url) { meta ->
                 if (!isCurrentPage(tab, url)) return@requestPageMeta
                 val title = meta.bestTitle.takeIf { it.isNotBlank() && it != "网页" } ?: localTitle
-                val candidates = (localIconUrls + meta.iconUrls).distinct()
+                val candidates = (meta.iconUrls + localIconUrls).distinct()
                 SiteIdentityHelper.fetchBestBitmapForPage(web, candidates, url) { bitmap ->
                     if (!isCurrentPage(tab, url)) return@fetchBestBitmapForPage
                     val resolved = bitmap ?: localBitmap
@@ -3235,7 +3238,7 @@ open class MainActivity : AppCompatActivity() {
 
     private data class LocalMetadataResult(
         val title: String,
-        val rasterIcon: Bitmap?,
+        val iconPath: String?,
         val info: LocalIdentity.Info?
     )
 
@@ -3246,89 +3249,62 @@ open class MainActivity : AppCompatActivity() {
                 entryPath = entry
             )
         }.getOrNull() ?: return LocalMetadataResult(fallback, null, null)
-        return LocalMetadataResult(info.title, decodeLocalIdentity(info), info)
+        val bitmap = decodeLocalIdentity(info)
+        return LocalMetadataResult(info.title, saveWebsiteIcon("local_" + folder.name, bitmap), info)
     }
 
     private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
         importWorker.execute {
             val fallback = name.ifBlank { entry.substringAfterLast('/') }
             val identity = localMetadata(site.folder, entry, fallback)
+            val title = identity.title
+            val icon = identity.iconPath
             val large = File(site.folder, entry).length() >= 8L * 1024 * 1024
-            val candidates = identity.info?.iconCandidates.orEmpty()
-            val svg = if (identity.rasterIcon == null) {
-                candidates.firstNotNullOfOrNull { it.dataUri?.takeIf(SiteIdentityHelper::isSvgDataUri) }
-            } else {
-                candidates.firstOrNull()?.dataUri?.takeIf(SiteIdentityHelper::isSvgDataUri)
-            }
             runOnUiThread {
-                if (isDestroyed || isFinishing) {
+                if (isDestroyed || isFinishing) { discardImport(site); return@runOnUiThread }
+                val url = site.url(entry)
+                val stored = runCatching {
+                    val selected = database.ensureCategory(category)
+                    check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
+                        category = selected, createdAt = System.currentTimeMillis())) >= 0)
+                    val info = identity.info
+                    val firstIcon = info?.iconCandidates?.firstOrNull()
+                    val iconReference = firstIcon?.dataUri
+                        ?: firstIcon?.remoteUrl
+                        ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
+                    siteMetadataRepository.record(
+                        url,
+                        canonicalUrl = url,
+                        startUrl = info?.startUrl,
+                        scope = info?.scope,
+                        title = title,
+                        name = info?.name,
+                        shortName = info?.shortName,
+                        iconUrl = iconReference,
+                        iconLocalPath = icon,
+                        iconSource = info?.iconSource ?: "local_html",
+                        iconQuality = if (icon != null) info?.iconQuality else null,
+                        isLocalSite = true,
+                        localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
+                        localEntry = entry,
+                        metadataStatus = if (icon != null) "resolved" else "icon-pending"
+                    )
+                    localIndex.edit().putString(url, title).apply()
+                    selected
+                }
+                stored.onSuccess { selected ->
+                    currentCategory = selected
+                    if (large) {
+                        showHome()
+                        MalDialog(this).setTitle("本地网页已保存").setMessage(title)
+                            .setPositiveButton("打开网页") { _, _ -> newTab(url) }
+                            .setNegativeButton("留在首页", null).show()
+                    } else newTab(url)
+                }.onFailure {
                     discardImport(site)
-                    return@runOnUiThread
+                    Toast.makeText(this, "无法保存网页 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
                 }
-                val complete: (Bitmap?) -> Unit = { renderedIcon ->
-                    saveImportedSite(site, entry, category, identity, renderedIcon ?: identity.rasterIcon, large)
-                }
-                if (svg == null) complete(null)
-                else SiteIdentityHelper.rasterizeInlineSvg(this, svg, complete)
             }
-        }
-    }
-
-    private fun saveImportedSite(
-        site: LocalSites.Imported,
-        entry: String,
-        category: String,
-        identity: LocalMetadataResult,
-        bitmap: Bitmap?,
-        large: Boolean
-    ) {
-        if (isDestroyed || isFinishing) {
-            discardImport(site)
-            return
-        }
-        val title = identity.title
-        val icon = saveWebsiteIcon("local_" + site.folder.name, bitmap)
-        val url = site.url(entry)
-        val stored = runCatching {
-            val selected = database.ensureCategory(category)
-            check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
-                category = selected, createdAt = System.currentTimeMillis())) >= 0)
-            val info = identity.info
-            val firstIcon = info?.iconCandidates?.firstOrNull()
-            val iconReference = firstIcon?.dataUri
-                ?: firstIcon?.remoteUrl
-                ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
-            siteMetadataRepository.record(
-                url,
-                canonicalUrl = url,
-                startUrl = info?.startUrl,
-                scope = info?.scope,
-                title = title,
-                name = info?.name,
-                shortName = info?.shortName,
-                iconUrl = iconReference,
-                iconLocalPath = icon,
-                iconSource = info?.iconSource ?: "local_html",
-                iconQuality = if (icon != null) info?.iconQuality else null,
-                isLocalSite = true,
-                localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
-                localEntry = entry,
-                metadataStatus = if (icon != null) "resolved" else "icon-pending"
-            )
-            localIndex.edit().putString(url, title).apply()
-            selected
-        }
-        stored.onSuccess { selected ->
-            currentCategory = selected
-            if (large) {
-                showHome()
-                MalDialog(this).setTitle("本地网页已保存").setMessage(title)
-                    .setPositiveButton("打开网页") { _, _ -> newTab(url) }
-                    .setNegativeButton("留在首页", null).show()
-            } else newTab(url)
-        }.onFailure {
-            discardImport(site)
-            Toast.makeText(this, "无法保存网页 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3355,9 +3331,9 @@ open class MainActivity : AppCompatActivity() {
 
     private fun localMenu() {
         val urls = localIndex.all.keys.sortedBy { localIndex.getString(it, "") }
-        val labels = listOf("导入本地网页") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
+        val labels = listOf("导入 HTML 或 ZIP") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
         MalDialog(this).setTitle("本地网页").setItems(labels.toTypedArray()) { _, i ->
-            if (i == 0) showLocalImportOptions()
+            if (i == 0) importPicker.launch(arrayOf("*/*"))
             else {
                 val url = urls[i - 1]
                 val title = localIndex.getString(url, "本地网页").orEmpty()
