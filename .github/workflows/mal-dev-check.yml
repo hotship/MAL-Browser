@@ -110,7 +110,7 @@ jobs:
           "$RUNNER_TEMP/gradle-9.7.1/bin/gradle" --no-daemon \
             :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease --stacktrace
 
-      - name: Verify WebAuthn credential classes in the signed APK
+      - name: Verify Chromium media and credential classes in the signed APK
         working-directory: MALBrowser-3.0.9-source
         shell: bash
         run: |
@@ -126,6 +126,14 @@ jobs:
               b"IdentityCredentialClient",
               b"SignalCredentialStateRequest",
           )}
+
+          required.update({
+              b"Lorg/chromium/components/media_router/caf/CafMediaRouteProvider;",
+              b"Lorg/chromium/components/media_router/caf/CafBaseMediaRouteProvider;",
+              b"Lcom/google/android/gms/cast/framework/SessionManagerListener;",
+              b"Lcom/google/android/gms/cast/framework/CastContext;",
+              b"Lcom/google/android/gms/cast/CastDevice;",
+          })
 
           def dex_table(dex, offset, fmt):
               count, start = struct.unpack_from("<II", dex, offset)
@@ -148,8 +156,8 @@ jobs:
                       required.discard(descriptor(dex, strings[types[class_def[0]]]))
 
           if required:
-              raise SystemExit("Missing WebAuthn runtime classes: " + ", ".join(x.decode() for x in sorted(required)))
-          print("PASS: signed APK contains the WebAuthn credential reporting classes.")
+              raise SystemExit("Missing Chromium runtime classes: " + ", ".join(x.decode() for x in sorted(required)))
+          print("PASS: signed APK contains the Chromium Cast and credential runtime classes.")
           PY
 
       - name: Verify exact 3.0.9 signing identity and Android upgrade metadata

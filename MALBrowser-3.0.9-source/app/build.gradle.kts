@@ -23,7 +23,7 @@ android {
         applicationId = "com.shixu.minibrowser"
         minSdk = 29
         targetSdk = 36
-        versionCode = 30
+        versionCode = 31
         versionName = "3.0.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -91,6 +91,9 @@ dependencies {
     // Cefrium 0.23.0: ARM64-only, royalty-free Chromium engine. H.264/AAC codecs are not bundled.
     implementation("com.cefrium:cefrium-sdk-core:0.23.0")
     implementation("com.cefrium:cefrium-native-libre-arm64-v8a:0.23.0")
+
+    // Chromium registers its Cast provider when a tab resumes its media session.
+    implementation("com.google.android.gms:play-services-cast-framework:22.1.0")
 
     // Cefrium core does not package the Play services classes used by WebAuthn credential reports.
     implementation("com.google.android.gms:play-services-identity-credentials:16.0.0-alpha12")
