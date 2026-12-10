@@ -363,6 +363,7 @@ internal class LocalSites(private val root: File) {
                     .thenBy { it.length }
                     .thenBy { it.lowercase() }
             )
+            .toList()
 
     fun exportFolder(id: String, output: java.io.OutputStream) {
         require(UUID.fromString(id).toString() == id)
