@@ -3,19 +3,19 @@ package com.shixu.minibrowser
 import android.content.Context
 import android.net.Uri
 import android.webkit.MimeTypeMap
+import android.util.Log
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import com.cefrium.CefriumContentRequest
 import com.cefrium.CefriumContentResponse
 import com.cefrium.CefriumContentServer
 import com.cefrium.CefriumProfile
-import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FilterInputStream
 import java.io.InputStream
 import java.util.UUID
-import java.util.zip.ZipInputStream
+import java.util.zip.ZipFile
 
 internal class LocalSites(private val root: File) {
     constructor(context: Context) : this(File(context.filesDir, "local_sites"))
@@ -96,83 +96,273 @@ internal class LocalSites(private val root: File) {
         return registered
     }
 
+    enum class ImportMode { AUTO, HTML, ZIP }
+
+    data class ImportSource(
+        val path: String,
+        val isDirectory: Boolean = false,
+        val openStream: (() -> InputStream)? = null
+    )
+
     data class Imported(val folder: File, val entries: List<String>) {
         fun url(entry: String): String = Uri.Builder().scheme("https")
             .authority(folder.name + "-mal.invalid").path("/" + entry).build().toString()
     }
 
-    fun import(input: InputStream, name: String, progress: (Long) -> Unit = {}): Imported {
+    fun import(input: InputStream, name: String, progress: (Long) -> Unit = {}): Imported =
+        import(input, name, ImportMode.AUTO, progress)
+
+    /**
+     * Spool the selected document first, then use ZipFile so the central directory,
+     * entry sizes and CRC metadata are available before a site is committed.
+     */
+    fun import(
+        input: InputStream,
+        name: String,
+        mode: ImportMode,
+        progress: (Long) -> Unit = {}
+    ): Imported {
+        check(root.mkdirs() || root.isDirectory) { "无法创建本地网站目录" }
+        val staging = File(root, ".staging")
+        check(staging.mkdirs() || staging.isDirectory) { "无法创建导入暂存目录" }
+        val source = File(staging, UUID.randomUUID().toString() + ".source")
+        try {
+            var received = 0L
+            source.outputStream().buffered().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var nextReport = 0L
+                while (true) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw java.io.InterruptedIOException("导入已取消")
+                    }
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    received += count
+                    require(received <= MAX_IMPORT_BYTES) { "单次导入上限为 1 GB" }
+                    output.write(buffer, 0, count)
+                    if (received >= nextReport) {
+                        require(staging.usableSpace > 32L * 1024 * 1024) { "手机可用空间不足，请至少预留 32 MB" }
+                        progress(received)
+                        nextReport = received + 4L * 1024 * 1024
+                    }
+                }
+            }
+            require(received > 0L) { "所选文件为空" }
+
+            val header = ByteArray(4)
+            val headerCount = source.inputStream().use { it.read(header) }
+            val isZip = headerCount >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4b.toByte()
+            when (mode) {
+                ImportMode.ZIP -> require(isZip) { "所选文件不是有效 ZIP 压缩包" }
+                ImportMode.HTML -> require(!isZip) { "这里需要选择单个 HTML 文件；完整网站请使用 ZIP 或文件夹导入" }
+                ImportMode.AUTO -> Unit
+            }
+
+            val folder = File(root, UUID.randomUUID().toString())
+            check(folder.mkdirs()) { "无法创建本地网站目录" }
+            try {
+                if (isZip) {
+                    extractZip(source, folder, progress)
+                    flattenSingleRootDirectory(folder)
+                } else {
+                    val prefix = ByteArray(4096)
+                    val prefixCount = source.inputStream().use { it.read(prefix) }.coerceAtLeast(0)
+                    val fragment = String(prefix, 0, prefixCount, Charsets.UTF_8)
+                    val looksLikeHtml = name.endsWith(".html", true) ||
+                        name.endsWith(".htm", true) ||
+                        Regex("""(?is)<(?:!doctype\s+html|html|head|body)\b""").containsMatchIn(fragment)
+                    require(mode != ImportMode.ZIP && looksLikeHtml) { "请选择 HTML 文件或完整 ZIP 网站包" }
+                    source.copyTo(File(folder, "index.html"))
+                    progress(File(folder, "index.html").length())
+                }
+
+                val entries = collectHtmlEntries(folder)
+                require(entries.isNotEmpty()) { "没有找到 HTML 入口" }
+                Log.i("MALLocalSite", "Import staged: id=" + folder.name +
+                    ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
+                return Imported(folder, entries)
+            } catch (error: Exception) {
+                folder.deleteRecursively()
+                throw error
+            }
+        } finally {
+            source.delete()
+            if (staging.listFiles().isNullOrEmpty()) staging.delete()
+        }
+    }
+
+    /**
+     * Import an already-unpacked folder selected through the Storage Access Framework.
+     * Paths are kept relative to the selected directory and validated before writing.
+     */
+    fun importDirectory(
+        sources: List<ImportSource>,
+        progress: (Long) -> Unit = {}
+    ): Imported {
+        check(root.mkdirs() || root.isDirectory) { "无法创建本地网站目录" }
+        require(sources.size <= MAX_IMPORT_ENTRIES) { "文件夹内文件数量过多（最多 8192 项）" }
         val folder = File(root, UUID.randomUUID().toString())
-        check(folder.mkdirs())
-        val htmlEntries = mutableListOf<String>()
-        var bytes = 0L
-        val buffer = ByteArray(64 * 1024)
-        var nextReport = 0L
-        fun checkpoint() {
-            if (Thread.currentThread().isInterrupted) throw java.io.InterruptedIOException("导入已取消")
-            if (bytes >= nextReport) {
-                require(folder.usableSpace > 32L * 1024 * 1024) { "手机可用空间不足，请至少预留 32 MB" }
-                nextReport = bytes + 4L * 1024 * 1024
+        check(folder.mkdirs()) { "无法创建本地网站目录" }
+        try {
+            var bytes = 0L
+            var nextReport = 0L
+            for (source in sources) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw java.io.InterruptedIOException("导入已取消")
+                }
+                val relative = safeRelativePath(source.path)
+                if (relative.isBlank() || isArchiveMetadata(relative)) continue
+                val target = File(folder, relative).canonicalFile
+                require(target.path.startsWith(folder.canonicalPath + File.separator)) { "文件路径越界" }
+                if (source.isDirectory) {
+                    require(target.mkdirs() || target.isDirectory) { "无法创建文件夹：" + relative }
+                } else {
+                    val parent = target.parentFile ?: error("文件路径无效：" + relative)
+                    require(parent.mkdirs() || parent.isDirectory) { "无法创建文件夹：" + relative }
+                    require(target.createNewFile()) { "文件夹中存在重复文件：" + relative }
+                    val stream = source.openStream?.invoke() ?: error("无法读取文件：" + relative)
+                    stream.use { input ->
+                        target.outputStream().buffered().use { output ->
+                            val buffer = ByteArray(64 * 1024)
+                            while (true) {
+                                if (Thread.currentThread().isInterrupted) {
+                                    throw java.io.InterruptedIOException("导入已取消")
+                                }
+                                val count = input.read(buffer)
+                                if (count < 0) break
+                                bytes += count
+                                require(bytes <= MAX_IMPORT_BYTES) { "单次导入上限为 1 GB" }
+                                output.write(buffer, 0, count)
+                                if (bytes >= nextReport) {
+                                    require(folder.usableSpace > 32L * 1024 * 1024) { "手机可用空间不足，请至少预留 32 MB" }
+                                    progress(bytes)
+                                    nextReport = bytes + 4L * 1024 * 1024
+                                }
+                            }
+                        }
+                    }
+                }
                 progress(bytes)
             }
-        }
-        fun copy(stream: InputStream, target: File) {
-            check(target.parentFile!!.mkdirs() || target.parentFile!!.isDirectory)
-            check(target.createNewFile()) { "压缩包包含重复文件" }
-            if (target.extension.equals("html", true) || target.extension.equals("htm", true)) {
-                val path = target.relativeTo(folder).invariantSeparatorsPath
-                if (!path.startsWith("__MACOSX/")) htmlEntries.add(path)
-            }
-            target.outputStream().buffered().use { out ->
-                checkpoint()
-                while (true) {
-                    val n = stream.read(buffer)
-                    if (n < 0) break
-                    bytes += n
-                    require(bytes <= 1024L * 1024 * 1024) { "单次导入上限为 1 GB" }
-                    checkpoint()
-                    out.write(buffer, 0, n)
-                }
-            }
-        }
-        try {
-            BufferedInputStream(input).use { stream ->
-                stream.mark(4)
-                val zip = stream.read() == 0x50 && stream.read() == 0x4b
-                stream.reset()
-                if (zip) ZipInputStream(stream).use { archive ->
-                    var count = 0
-                    while (true) {
-                        val entry = archive.nextEntry ?: break
-                        require(++count <= 8192) { "压缩包文件数过多" }
-                        val path = entry.name.replace('\\', '/')
-                        require(path.length <= 2048 && path.count { it == '/' } <= 64) { "文件夹层级或名称过长" }
-                        require(!path.startsWith("/") && ".." !in path.split('/')) { "文件路径无效" }
-                        val target = File(folder, path).canonicalFile
-                        require(target.path.startsWith(folder.canonicalPath + File.separator))
-                        if (entry.isDirectory) {
-                            require(archive.read() == -1) { "ZIP 目录条目包含文件内容" }
-                        } else copy(archive, target)
-                    }
-                } else {
-                    stream.mark(4096)
-                    val sniff = ByteArray(4096)
-                    val count = stream.read(sniff)
-                    stream.reset()
-                    val fragment = String(sniff, 0, maxOf(count, 0), Charsets.UTF_8)
-                    require(name.endsWith(".html", true) || name.endsWith(".htm", true) ||
-                        listOf("<html", "<!doctype html", "<head", "<title").any { fragment.contains(it, true) }) { "请选择 HTML 或 ZIP 文件" }
-                    copy(stream, File(folder, "index.html"))
-                }
-            }
-            val entries = htmlEntries.sortedWith(compareBy<String> { !it.substringAfterLast('/').equals("index.html", true) }.thenBy { it.length }).toList()
-            require(entries.isNotEmpty()) { "没有找到 HTML 入口" }
+            val entries = collectHtmlEntries(folder)
+            require(entries.isNotEmpty()) { "所选文件夹中没有找到 HTML 入口，请选择网站根目录" }
+            Log.i("MALLocalSite", "Directory import staged: id=" + folder.name +
+                ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
             return Imported(folder, entries)
         } catch (error: Exception) {
             folder.deleteRecursively()
             throw error
         }
     }
+
+    private fun extractZip(archiveFile: File, folder: File, progress: (Long) -> Unit) {
+        var bytes = 0L
+        var nextReport = 0L
+        var count = 0
+        ZipFile(archiveFile, Charsets.UTF_8).use { archive ->
+            val entries = archive.entries()
+            while (entries.hasMoreElements()) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw java.io.InterruptedIOException("导入已取消")
+                }
+                val entry = entries.nextElement()
+                require(++count <= MAX_IMPORT_ENTRIES) { "压缩包文件数过多（最多 8192 项）" }
+                val relative = safeRelativePath(entry.name)
+                if (relative.isBlank() || isArchiveMetadata(relative)) continue
+                val target = File(folder, relative).canonicalFile
+                require(target.path.startsWith(folder.canonicalPath + File.separator)) { "压缩包包含越界文件路径" }
+                if (entry.isDirectory) {
+                    require(target.mkdirs() || target.isDirectory) { "无法创建压缩包目录：" + relative }
+                    continue
+                }
+                val parent = target.parentFile ?: error("压缩包文件路径无效：" + relative)
+                require(parent.mkdirs() || parent.isDirectory) { "无法创建压缩包目录：" + relative }
+                require(!target.exists() && target.createNewFile()) { "压缩包包含重复文件：" + relative }
+                if (entry.size > 0L) {
+                    require(entry.size <= MAX_IMPORT_BYTES && bytes + entry.size <= MAX_IMPORT_BYTES) {
+                        "解压后的文件总量超过 1 GB"
+                    }
+                }
+                archive.getInputStream(entry).use { input ->
+                    target.outputStream().buffered().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            bytes += read
+                            require(bytes <= MAX_IMPORT_BYTES) { "解压后的文件总量超过 1 GB" }
+                            output.write(buffer, 0, read)
+                            if (bytes >= nextReport) {
+                                require(folder.usableSpace > 32L * 1024 * 1024) { "手机可用空间不足，请至少预留 32 MB" }
+                                progress(bytes)
+                                nextReport = bytes + 4L * 1024 * 1024
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        progress(bytes)
+    }
+
+    private fun safeRelativePath(raw: String): String {
+        val normalized = raw.replace('\\', '/')
+        require(normalized.length <= MAX_IMPORT_PATH_LENGTH) { "文件路径过长" }
+        require(!normalized.startsWith("/") && !Regex("^[A-Za-z]:").containsMatchIn(normalized)) {
+            "压缩包包含绝对路径"
+        }
+        val parts = normalized.split('/').filter { it.isNotEmpty() && it != "." }
+        require(parts.none { part -> part == ".." || part.any { it.code == 0 } }) {
+            "压缩包包含不安全的文件路径"
+        }
+        require(parts.size <= MAX_IMPORT_DEPTH) { "文件夹层级过深" }
+        return parts.joinToString("/")
+    }
+
+    private fun isArchiveMetadata(path: String): Boolean =
+        path == "__MACOSX" || path.startsWith("__MACOSX/") ||
+            path.substringAfterLast('/') == ".DS_Store" ||
+            path.substringAfterLast('/') == "Thumbs.db"
+
+    /** A ZIP with one wrapper directory is treated as the website root. */
+    private fun flattenSingleRootDirectory(folder: File) {
+        val children = folder.listFiles()?.filterNot {
+            it.name == "__MACOSX" || it.name == ".DS_Store" || it.name == "Thumbs.db"
+        } ?: return
+        if (children.size != 1 || !children.single().isDirectory) return
+        val wrapper = children.single()
+        wrapper.listFiles().orEmpty().forEach { child ->
+            val destination = File(folder, child.name)
+            require(!destination.exists()) { "ZIP 根目录中存在重复文件名" }
+            val moved = child.renameTo(destination)
+            if (!moved) {
+                if (child.isDirectory) child.copyRecursively(destination, overwrite = false)
+                else child.copyTo(destination, overwrite = false)
+                child.deleteRecursively()
+            }
+        }
+        wrapper.deleteRecursively()
+    }
+
+    private fun collectHtmlEntries(folder: File): List<String> =
+        folder.walkTopDown()
+            .filter { it.isFile && (it.extension.equals("html", true) || it.extension.equals("htm", true)) }
+            .map { it.relativeTo(folder).invariantSeparatorsPath }
+            .filterNot(::isArchiveMetadata)
+            .sortedWith(
+                compareBy<String> {
+                    val fileName = it.substringAfterLast('/').lowercase()
+                    when {
+                        '/' !in it && fileName == "index.html" -> 0
+                        '/' !in it && fileName == "index.htm" -> 1
+                        fileName == "index.html" -> 2
+                        fileName == "index.htm" -> 3
+                        else -> 4
+                    }
+                }.thenBy { it.count { character -> character == '/' } }
+                    .thenBy { it.length }
+                    .thenBy { it.lowercase() }
+            )
 
     fun exportFolder(id: String, output: java.io.OutputStream) {
         require(UUID.fromString(id).toString() == id)
@@ -204,10 +394,11 @@ internal class LocalSites(private val root: File) {
         val file = File(folder, uri.path.orEmpty().trimStart('/')).canonicalFile
         if (!file.path.startsWith(folder.canonicalPath + File.separator) || !file.isFile) return missing()
         val mime = when (file.extension.lowercase()) {
-            "js", "mjs" -> "application/javascript"
+            "js", "mjs", "cjs" -> "application/javascript"
             "css" -> "text/css"
             "html", "htm" -> "text/html"
-            "json", "webmanifest" -> "application/json"
+            "json" -> "application/json"
+            "webmanifest" -> "application/manifest+json"
             "wasm" -> "application/wasm"
             "svg" -> "image/svg+xml"
             else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
@@ -250,25 +441,27 @@ internal class LocalSites(private val root: File) {
 
         override fun serve(request: CefriumContentRequest): CefriumContentResponse {
             val encodedPath = request.path.orEmpty().substringBefore('?').substringBefore('#')
-            val decoded = runCatching { Uri.decode(encodedPath) }.getOrNull() ?: return notFound()
+            val decoded = runCatching { Uri.decode(encodedPath) }.getOrNull() ?: return notFound("invalid URL encoding")
             val raw = decoded.replace('\\', '/').trimStart('/')
             val trimmed = raw.trimEnd('/')
             val relative = if (trimmed.isBlank()) "index.html" else trimmed
             val parts = relative.split('/')
             if (relative.length > 2048 || relative.any { it.code == 0 } ||
                 parts.any { it.isBlank() || it == "." || it == ".." }
-            ) return notFound()
+            ) return notFound("unsafe path: " + relative)
 
-            val candidate = runCatching { File(base, relative).canonicalFile }.getOrNull() ?: return notFound()
+            val candidate = runCatching { File(base, relative).canonicalFile }.getOrNull()
+                ?: return notFound("cannot resolve path: " + relative)
             val file = if (candidate.isDirectory) File(candidate, "index.html").canonicalFile else candidate
-            if (!file.isFile || !file.path.startsWith(basePrefix)) return notFound()
+            if (!file.isFile || !file.path.startsWith(basePrefix)) return notFound("missing or out-of-root file: " + relative)
 
             val extension = file.extension.lowercase()
             val mime = when (extension) {
-                "js", "mjs" -> "application/javascript"
+                "js", "mjs", "cjs" -> "application/javascript"
                 "css" -> "text/css"
                 "html", "htm" -> "text/html"
-                "json", "webmanifest" -> "application/json"
+                "json" -> "application/json"
+            "webmanifest" -> "application/manifest+json"
                 "wasm" -> "application/wasm"
                 "svg" -> "image/svg+xml"
                 "mp4", "m4v" -> "video/mp4"
@@ -280,6 +473,7 @@ internal class LocalSites(private val root: File) {
                 else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: "application/octet-stream"
             }
             val size = file.length()
+            Log.v("MALLocalSite", request.method + " /" + relative + " -> 200 (" + mime + ", " + size + " bytes)")
             val rangeHeader = runCatching { request.getHeader("Range") }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: runCatching {
                     request.headers?.entries?.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value
@@ -336,10 +530,12 @@ internal class LocalSites(private val root: File) {
             return start to end
         }
 
-        private fun notFound(): CefriumContentResponse =
-            CefriumContentResponse("text/plain", ByteArrayInputStream(ByteArray(0)))
+        private fun notFound(reason: String = "not found"): CefriumContentResponse {
+            Log.w("MALLocalSite", "404 " + reason)
+            return CefriumContentResponse("text/plain", ByteArrayInputStream(ByteArray(0)))
                 .setStatus(404, "Not Found")
                 .setCharset("utf-8")
+        }
     }
 
     private fun parseRange(header: String): Pair<Long?, Long?>? {
@@ -353,6 +549,10 @@ internal class LocalSites(private val root: File) {
     }
 
     companion object {
+        private const val MAX_IMPORT_BYTES = 1024L * 1024L * 1024L
+        private const val MAX_IMPORT_ENTRIES = 8192
+        private const val MAX_IMPORT_PATH_LENGTH = 2048
+        private const val MAX_IMPORT_DEPTH = 64
         private val registeredCefriumOrigins = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     }
 

@@ -2745,15 +2745,40 @@ open class MainActivity : AppCompatActivity() {
                 currentCategory = category
                 showHome()
             }
-        }, { importPicker.launch(arrayOf("*/*")) }, ::localMenu)
+        }, ::showLocalImportOptions, ::localMenu)
     }
     private val localIndex by lazy { getSharedPreferences("local_site_entries", MODE_PRIVATE) }
     private val importWorker = Executors.newSingleThreadExecutor()
+    private var pendingImportMode = LocalSites.ImportMode.AUTO
     private val importPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) importDocument(uri)
+        if (uri != null) importDocument(uri, pendingImportMode)
+    }
+    private val importDirectoryPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) importDirectory(uri)
     }
 
-    private fun importDocument(uri: Uri) {
+    private fun showLocalImportOptions() {
+        MalDialog(this)
+            .setTitle("导入本地网页")
+            .setMessage("单个 HTML 只导入当前页面；ZIP 和文件夹会完整导入其中的 HTML、JS、CSS、图片、字体及目录结构。")
+            .setItems(arrayOf("单个 HTML 文件", "ZIP 完整网站", "已解压的网站文件夹")) { _, which ->
+                when (which) {
+                    0 -> {
+                        pendingImportMode = LocalSites.ImportMode.HTML
+                        importPicker.launch(arrayOf("text/html", "application/xhtml+xml", "application/octet-stream"))
+                    }
+                    1 -> {
+                        pendingImportMode = LocalSites.ImportMode.ZIP
+                        importPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+                    }
+                    2 -> importDirectoryPicker.launch(null)
+                }
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun importDocument(uri: Uri, mode: LocalSites.ImportMode) {
         val category = currentCategory
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val status = TextView(this).apply { text = "正在读取本地文件…" }
@@ -2768,9 +2793,13 @@ open class MainActivity : AppCompatActivity() {
                     }
                 }.getOrNull() ?: uri.lastPathSegment.orEmpty()
                 val site = contentResolver.openInputStream(uri)?.use { stream ->
-                    localSites.import(stream, name) { bytes ->
-                        if (cancelled.get() || isDestroyed || isFinishing) throw java.io.InterruptedIOException("导入已取消")
-                        runOnUiThread { if (dialog.isShowing) status.text = "已写入 ${bytes / (1024 * 1024)} MB" }
+                    localSites.import(stream, name, mode) { bytes ->
+                        if (cancelled.get() || isDestroyed || isFinishing) {
+                            throw java.io.InterruptedIOException("导入已取消")
+                        }
+                        runOnUiThread {
+                            if (dialog.isShowing) status.text = "已读取/解压 " + (bytes / (1024 * 1024)) + " MB"
+                        }
                     }
                 } ?: error("无法读取所选文件")
                 site to name.substringBeforeLast('.')
@@ -2786,15 +2815,113 @@ open class MainActivity : AppCompatActivity() {
                         discardImport(site)
                         return@onSuccess
                     }
-                    val entry = site.entries.firstOrNull { it.equals("index.html", true) } ?: site.entries.singleOrNull()
-                    if (entry != null) finishImport(site, entry, name, category)
-                    else MalDialog(this).setTitle("选择入口 HTML").setItems(site.entries.toTypedArray()) { _, i ->
-                        finishImport(site, site.entries[i], name, category)
-                    }.setOnCancelListener { discardImport(site) }.show()
+                    completeImportedSite(site, name, category)
                 }.onFailure {
-                    if (!isDestroyed && !cancelled.get()) Toast.makeText(this, "导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
+                    if (!isDestroyed && !cancelled.get()) {
+                        Toast.makeText(this, "导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
+                    }
                 }
             }
+        }
+    }
+
+    private fun importDirectory(uri: Uri) {
+        runCatching {
+            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val rootDocument = androidx.documentfile.provider.DocumentFile.fromTreeUri(this, uri)
+        if (rootDocument == null || !rootDocument.isDirectory) {
+            Toast.makeText(this, "无法读取所选文件夹。", Toast.LENGTH_LONG).show()
+            return
+        }
+        val category = currentCategory
+        val folderName = rootDocument.name?.takeIf { it.isNotBlank() } ?: "本地网站"
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val status = TextView(this).apply { text = "正在扫描网站文件夹…" }
+        val dialog = MalDialog(this).setTitle("导入本地网站文件夹").setView(status)
+            .setNegativeButton("取消") { _, _ -> cancelled.set(true) }
+            .setOnCancelListener { cancelled.set(true) }.show()
+
+        importWorker.execute {
+            val result = runCatching {
+                val sources = ArrayList<LocalSites.ImportSource>()
+                fun collect(directory: androidx.documentfile.provider.DocumentFile, prefix: String, depth: Int) {
+                    if (cancelled.get()) throw java.io.InterruptedIOException("导入已取消")
+                    require(depth <= 64) { "文件夹层级过深" }
+                    for (child in directory.listFiles()) {
+                        if (cancelled.get()) throw java.io.InterruptedIOException("导入已取消")
+                        val childName = child.name?.takeIf { it.isNotBlank() } ?: continue
+                        val relative = if (prefix.isBlank()) childName else prefix + "/" + childName
+                        when {
+                            child.isDirectory -> {
+                                sources += LocalSites.ImportSource(relative, isDirectory = true)
+                                require(sources.size <= 8192) { "文件夹内文件数量过多（最多 8192 项）" }
+                                collect(child, relative, depth + 1)
+                            }
+                            child.isFile -> {
+                                sources += LocalSites.ImportSource(
+                                    relative,
+                                    isDirectory = false,
+                                    openStream = {
+                                        contentResolver.openInputStream(child.uri)
+                                            ?: error("无法读取文件：" + relative)
+                                    }
+                                )
+                            }
+                        }
+                        require(sources.size <= 8192) { "文件夹内文件数量过多（最多 8192 项）" }
+                    }
+                }
+                collect(rootDocument, "", 0)
+                val site = localSites.importDirectory(sources) { bytes ->
+                    if (cancelled.get() || isDestroyed || isFinishing) {
+                        throw java.io.InterruptedIOException("导入已取消")
+                    }
+                    runOnUiThread {
+                        if (dialog.isShowing) status.text = "已复制 " + (bytes / (1024 * 1024)) + " MB"
+                    }
+                }
+                site to folderName
+            }
+            if (cancelled.get() || isDestroyed || isFinishing) {
+                result.getOrNull()?.first?.folder?.deleteRecursively()
+                return@execute
+            }
+            runOnUiThread {
+                if (dialog.isShowing) dialog.dismiss()
+                result.onSuccess { (site, name) ->
+                    if (cancelled.get() || isDestroyed || isFinishing) {
+                        discardImport(site)
+                        return@onSuccess
+                    }
+                    completeImportedSite(site, name, category)
+                }.onFailure {
+                    if (!isDestroyed && !cancelled.get()) {
+                        Toast.makeText(this, "文件夹导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun completeImportedSite(site: LocalSites.Imported, name: String, category: String) {
+        val rootIndex = site.entries.firstOrNull {
+            '/' !in it && (it.equals("index.html", true) || it.equals("index.htm", true))
+        }
+        val nestedIndex = site.entries.filter {
+            val fileName = it.substringAfterLast('/')
+            fileName.equals("index.html", true) || fileName.equals("index.htm", true)
+        }
+        val entry = rootIndex ?: nestedIndex.singleOrNull() ?: site.entries.singleOrNull()
+        if (entry != null) {
+            finishImport(site, entry, name, category)
+        } else {
+            MalDialog(this).setTitle("选择入口 HTML")
+                .setItems(site.entries.toTypedArray()) { _, index ->
+                    finishImport(site, site.entries[index], name, category)
+                }
+                .setOnCancelListener { discardImport(site) }
+                .show()
         }
     }
 
@@ -2926,8 +3053,11 @@ open class MainActivity : AppCompatActivity() {
         for (candidate in info.iconCandidates) {
             val bitmap = candidate.file?.let { file ->
                 runCatching {
-                    file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }
-                        ?.let { decodeIconSampled(it, 192, 192) }
+                    file.takeIf { it.isFile && it.length() in 1..(2L * 1024L * 1024L) }?.let {
+                        decodeIconSampled(it, 192, 192)
+                            ?: SiteIdentityHelper.decodeSvgFile(it)
+                            ?: if (it.extension.equals("ico", true)) SiteIdentityHelper.decodeIcoFile(it) else null
+                    }
                 }.getOrNull()
             } ?: candidate.dataUri?.let { runCatching { SiteIdentityHelper.decodeDataUrl(it) }.getOrNull() }
             if (bitmap != null) return bitmap

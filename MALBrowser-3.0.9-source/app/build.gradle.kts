@@ -23,8 +23,8 @@ android {
         applicationId = "com.shixu.minibrowser"
         minSdk = 29
         targetSdk = 36
-        versionCode = 26
-        versionName = "3.0.12"
+        versionCode = 27
+        versionName = "3.0.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -85,6 +85,8 @@ dependencies {
     implementation("androidx.webkit:webkit:1.17.1")
     implementation("androidx.mediarouter:mediarouter:1.7.0")
     implementation("androidx.browser:browser:1.8.0")
+    implementation("androidx.documentfile:documentfile:1.1.0")
+    implementation("com.caverock:androidsvg-aar:1.4")
 
     // Cefrium 0.23.0: ARM64-only, royalty-free Chromium engine. H.264/AAC codecs are not bundled.
     implementation("com.cefrium:cefrium-sdk-core:0.23.0")

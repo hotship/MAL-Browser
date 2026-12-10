@@ -14,6 +14,7 @@ import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.WebView
 import com.cefrium.CefriumBrowser
+import com.caverock.androidsvg.SVG
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -741,19 +742,86 @@ object SiteIdentityHelper {
         } finally { connection.disconnect() }
     }
 
+    fun decodeSvgFile(file: java.io.File): Bitmap? = runCatching {
+        if (!file.isFile || file.length() !in 1..(2L * 1024L * 1024L)) return@runCatching null
+        rasterizeSvg(file.readBytes())
+    }.getOrNull()
+
+    /**
+     * ICO files commonly contain one or more PNG payloads. Decode those directly;
+     * DIB-only ICOs are left for Chromium's image decoder when the page is opened.
+     */
+    fun decodeIcoFile(file: java.io.File): Bitmap? = runCatching {
+        if (!file.isFile || file.length() !in 22..(2L * 1024L * 1024L)) return@runCatching null
+        val bytes = file.readBytes()
+        fun u16(offset: Int): Int =
+            (bytes[offset].toInt() and 0xff) or ((bytes[offset + 1].toInt() and 0xff) shl 8)
+        fun u32(offset: Int): Long =
+            (bytes[offset].toLong() and 0xffL) or
+                ((bytes[offset + 1].toLong() and 0xffL) shl 8) or
+                ((bytes[offset + 2].toLong() and 0xffL) shl 16) or
+                ((bytes[offset + 3].toLong() and 0xffL) shl 24)
+        if (u16(0) != 0 || u16(2) != 1) return@runCatching null
+        val count = u16(4).coerceIn(1, 256)
+        data class IcoImage(val area: Int, val bits: Int, val offset: Int, val size: Int)
+        val images = (0 until count).mapNotNull { index ->
+            val entry = 6 + index * 16
+            if (entry + 16 > bytes.size) return@mapNotNull null
+            val width = (bytes[entry].toInt() and 0xff).let { if (it == 0) 256 else it }
+            val height = (bytes[entry + 1].toInt() and 0xff).let { if (it == 0) 256 else it }
+            val size = u32(entry + 8)
+            val offset = u32(entry + 12)
+            if (size <= 0L || size > Int.MAX_VALUE || offset < 0L ||
+                offset > bytes.size.toLong() || offset + size > bytes.size.toLong()
+            ) null else IcoImage(width * height, u16(entry + 6), offset.toInt(), size.toInt())
+        }.sortedWith(compareByDescending<IcoImage> { it.area }.thenByDescending { it.bits })
+        for (image in images) {
+            val bitmap = BitmapFactory.decodeByteArray(bytes, image.offset, image.size)
+            if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) return@runCatching bitmap
+        }
+        null
+    }.getOrNull()
+
+    private fun rasterizeSvg(bytes: ByteArray): Bitmap? = runCatching {
+        if (bytes.isEmpty() || bytes.size > 2 * 1024 * 1024) return@runCatching null
+        val svg = SVG.getFromInputStream(java.io.ByteArrayInputStream(bytes))
+        val bitmap = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888)
+        svg.renderToCanvas(Canvas(bitmap))
+        bitmap
+    }.getOrNull()
+
+    private fun decodeDataUrlPayload(body: String): ByteArray? = runCatching {
+        val output = java.io.ByteArrayOutputStream(body.length)
+        var index = 0
+        while (index < body.length) {
+            if (body[index] == '%') {
+                require(index + 2 < body.length) { "Invalid data URI escape" }
+                val high = Character.digit(body[index + 1], 16)
+                val low = Character.digit(body[index + 2], 16)
+                require(high >= 0 && low >= 0) { "Invalid data URI escape" }
+                output.write((high shl 4) or low)
+                index += 3
+            } else {
+                val codePoint = body.codePointAt(index)
+                output.write(String(Character.toChars(codePoint)).toByteArray(Charsets.UTF_8))
+                index += Character.charCount(codePoint)
+            }
+        }
+        output.toByteArray()
+    }.getOrNull()
+
     fun decodeDataUrl(url: String): Bitmap? {
         if (url.length > 512_000) return null
         val comma = url.indexOf(',')
         if (comma <= 0) return null
         val header = url.substring(0, comma).lowercase()
-        if (header.contains("image/svg")) return null
         val body = url.substring(comma + 1)
         val bytes = if (header.contains(";base64")) {
             runCatching { Base64.decode(body, Base64.DEFAULT) }.getOrNull()
         } else {
-            runCatching { java.net.URLDecoder.decode(body, "UTF-8").toByteArray(Charsets.ISO_8859_1) }.getOrNull()
+            decodeDataUrlPayload(body)
         } ?: return null
-        return SmallImage.decode(bytes)
+        return if (header.contains("image/svg")) rasterizeSvg(bytes) else SmallImage.decode(bytes)
     }
 
     private fun httpGetText(url: String, userAgent: String?, cookie: String?, referer: String?): String? {
