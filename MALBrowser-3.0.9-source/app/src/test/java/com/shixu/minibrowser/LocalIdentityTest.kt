@@ -127,6 +127,50 @@ class LocalIdentityTest {
         assertEquals(dataUri, info.iconCandidates.single().dataUri)
     }
 
+    @Test
+    fun manifestRemoteCdnIconIsKeptAndPwaShortNameWins() {
+        val iconUrl = "https://tc-new.z.wiki/autoupload/example/IMG_8042.jpeg"
+        val html = write("pwa/index.html", """
+            <html><head>
+              <title>景叙·iPhone</title>
+              <link rel="manifest" href="manifest.json">
+            </head></html>
+        """.trimIndent())
+        write("pwa/manifest.json", """
+            {
+              "name": "景叙·iPhone",
+              "short_name": "景叙",
+              "display": "standalone",
+              "icons": [
+                {"src": "$iconUrl", "sizes": "192x192", "type": "image/png"}
+              ]
+            }
+        """.trimIndent())
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals("景叙", info.title)
+        assertEquals("景叙·iPhone", info.name)
+        assertEquals("manifest", info.iconSource)
+        assertEquals(iconUrl, info.iconCandidates.first().remoteUrl)
+    }
+
+    @Test
+    fun readsInlineDataManifestAndUsesItsAppLabel() {
+        val html = write("eve/index.html", """
+            <html><head>
+              <title>EVE Chat</title>
+              <link rel="manifest" href="data:application/json,%7B%22name%22%3A%22EVE%20Chat%22%2C%22short_name%22%3A%22EVE%20Chat%22%2C%22display%22%3A%22fullscreen%22%7D">
+            </head></html>
+        """.trimIndent())
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals("EVE Chat", info.title)
+        assertEquals("EVE Chat", info.name)
+        assertEquals("EVE Chat", info.shortName)
+    }
+
     private fun write(path: String, value: String): File {
         val file = File(root, path)
         file.parentFile?.mkdirs()
