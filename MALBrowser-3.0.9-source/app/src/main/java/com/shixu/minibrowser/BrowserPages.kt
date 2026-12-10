@@ -13,6 +13,14 @@ import android.webkit.WebView
 import android.widget.*
 import androidx.core.widget.doAfterTextChanged
 
+internal data class WebsitePreview(
+    val url: String,
+    val title: String?,
+    val icon: Bitmap?,
+    val completed: Boolean,
+    val finalUrl: String = url
+)
+
 internal class BrowserPages(private val host: FrameLayout) {
     private val context: Context get() = host.context
     private val ui = MalUi(context)
@@ -24,6 +32,7 @@ internal class BrowserPages(private val host: FrameLayout) {
 
     private var input: EditText? = null
     private var addFromTabs = false
+    private var cancelWebsitePreview: (() -> Unit)? = null
     fun saveState(bundle: Bundle) {
         bundle.putString("mal_screen", screen)
         bundle.putString("mal_input", input?.text?.toString())
@@ -48,6 +57,8 @@ internal class BrowserPages(private val host: FrameLayout) {
     fun trimPreviews() { thumbnails.evictAll() }
     fun forget(page: BrowserTab) { thumbnails.remove(page) }
     fun clear() {
+        cancelWebsitePreview?.invoke()
+        cancelWebsitePreview = null
         surface?.let {
             context.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
                 .hideSoftInputFromWindow(it.windowToken, 0)
@@ -80,8 +91,15 @@ internal class BrowserPages(private val host: FrameLayout) {
         return panel
     }
 
-    fun add(fromTabs: Boolean, returnTabs: () -> Unit, open: (String) -> Unit,
-            save: (String) -> Unit, importFile: () -> Unit, localLibrary: () -> Unit) {
+    fun add(
+        fromTabs: Boolean,
+        returnTabs: () -> Unit,
+        open: (String) -> Unit,
+        detect: (String, (WebsitePreview) -> Unit) -> (() -> Unit),
+        save: (WebsitePreview) -> Unit,
+        importFile: () -> Unit,
+        localLibrary: () -> Unit
+    ) {
         val panel = page("add", "添加网页") { if (fromTabs) returnTabs() else clear() }
         val scroll = ScrollView(context).apply { isFillViewport = true }
         panel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -97,6 +115,78 @@ internal class BrowserPages(private val host: FrameLayout) {
         input = url
         addFromTabs = fromTabs
         ui.append(column, url, 8)
+
+        val preview = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = ui.shape(ui.gray, 16)
+            setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12))
+            visibility = View.GONE
+        }
+        val image = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "网站图标"
+        }
+        preview.addView(image, LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)))
+        val labels = ui.column().apply { setPadding(ui.dp(12), 0, 0, 0) }
+        val title = ui.label("", 15, true)
+        val status = ui.label("", 12)
+        labels.addView(title)
+        labels.addView(status)
+        preview.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
+        ui.append(column, preview, 12)
+
+        val saveButton = ui.action("保存到首页").apply { isEnabled = false }
+        var ready: WebsitePreview? = null
+        var generation = 0
+        var pending: Runnable? = null
+        var stopProbe: (() -> Unit)? = null
+        fun cancelLookup() {
+            generation++
+            pending?.let { host.removeCallbacks(it) }
+            pending = null
+            stopProbe?.invoke()
+            stopProbe = null
+        }
+        cancelWebsitePreview = ::cancelLookup
+
+        url.doAfterTextChanged {
+            cancelLookup()
+            ready = null
+            saveButton.isEnabled = false
+            url.error = null
+            val address = com.shixu.minibrowser.web.UrlTools.normalize(url.text.toString())
+            preview.visibility = if (address == null) View.GONE else View.VISIBLE
+            if (address != null) {
+                title.text = android.net.Uri.parse(address).host.orEmpty()
+                status.text = "正在读取网页名称和图标…"
+                image.setImageDrawable(null)
+                val requestGeneration = generation
+                val lookup = Runnable {
+                    pending = null
+                    stopProbe = detect(address) { result ->
+                        if (generation == requestGeneration && surface === panel) {
+                            title.text = result.title ?: android.net.Uri.parse(address).host.orEmpty()
+                            image.setImageBitmap(result.icon)
+                            status.text = when {
+                                !result.completed -> "正在读取网页名称和图标…"
+                                result.title != null && result.icon != null -> "已读取名称和图标"
+                                result.icon == null && result.title == null -> "未读取到名称和图标，可使用网址保存"
+                                result.icon == null -> "已读取名称，未找到图标"
+                                else -> "已读取图标，未找到网页名称"
+                            }
+                            if (result.completed) {
+                                ready = result
+                                saveButton.isEnabled = true
+                            }
+                        }
+                    }
+                }
+                pending = lookup
+                host.postDelayed(lookup, 450L)
+            }
+        }
+
         fun submit(action: (String) -> Unit) {
             val normalized = com.shixu.minibrowser.web.UrlTools.normalize(url.text.toString())
             if (normalized == null) { url.error = "请输入有效网址"; url.requestFocus(); return }
@@ -108,7 +198,13 @@ internal class BrowserPages(private val host: FrameLayout) {
             if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_GO) { submit(open); true } else false
         }
         ui.append(column, ui.action("直接打开", true).apply { setOnClickListener { submit(open) } }, 16)
-        ui.append(column, ui.action("保存到首页").apply { setOnClickListener { submit(save) } }, 10)
+        saveButton.setOnClickListener {
+            submit { address ->
+                val result = ready
+                if (result != null && result.url == address) save(result)
+            }
+        }
+        ui.append(column, saveButton, 10)
         ui.append(column, ui.label("本地网页", 14, true), 32)
         ui.append(column, ui.action("导入 HTML 或 ZIP").apply { setOnClickListener { importFile() } }, 10)
         ui.append(column, ui.action("已导入的网页").apply { setOnClickListener { localLibrary() } }, 10)

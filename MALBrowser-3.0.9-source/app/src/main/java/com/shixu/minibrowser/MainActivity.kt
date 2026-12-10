@@ -114,6 +114,8 @@ open class MainActivity : AppCompatActivity() {
     private val tabUrls = mutableMapOf<BrowserTab, String>()
     private data class PopupOpener(val tab: BrowserTab, val shortcut: Boolean, val immersive: Boolean)
     private val popupOpeners = mutableMapOf<BrowserTab, PopupOpener>()
+    private val pendingChromiumPopups = mutableSetOf<CefriumBrowser>()
+    private val pendingWebAppLinks = mutableMapOf<BrowserTab, String>()
     private data class Authorization(val target: WebAuthorization.ReturnTarget, val observedAt: Long)
     private val authorizations = mutableMapOf<BrowserTab, Authorization>()
     private val externalReturns = mutableMapOf<BrowserTab, Authorization>()
@@ -416,8 +418,10 @@ open class MainActivity : AppCompatActivity() {
         pendingWebPermissionRequest?.deny()
         pendingWebPermissionRequest = null
         denyPendingCefriumPermission()
-        probes.forEach { it.stopLoading(); it.destroy() }
+        pages.clear()
+        probes.toList().forEach { probe -> runCatching { probe.stopLoading(); probe.destroy() } }
         probes.clear()
+        pendingLocalImports.toList().forEach(::discardImport)
         bridges.values.forEach { it.close() }
         cefriumBridges.values.forEach { it.close() }
         bridges.clear()
@@ -444,6 +448,10 @@ open class MainActivity : AppCompatActivity() {
             }
         }
         tabs.clear()
+        val pendingPopups = pendingChromiumPopups.toList()
+        pendingChromiumPopups.clear()
+        pendingPopups.forEach { popup -> runCatching { if (!popup.isClosed()) popup.close() } }
+        pendingWebAppLinks.clear()
         popupOpeners.clear()
         authorizations.clear()
         externalReturns.clear()
@@ -647,11 +655,13 @@ open class MainActivity : AppCompatActivity() {
 
         val configurationFailure = runCatching { configureBrowserTab(tab) }.exceptionOrNull()
         if (configurationFailure != null) {
-            if (!tab.isChromium) throw configurationFailure
-            cefriumBridges.remove(tab)?.close()
-            tabs.remove(tab)
-            binding.tabHost.removeView(tab)
-            tab.destroy()
+            val failedTab = tab
+            runCatching { bridges.remove(failedTab)?.close() }
+            runCatching { cefriumBridges.remove(failedTab)?.close() }
+            tabs.remove(failedTab)
+            binding.tabHost.removeView(failedTab)
+            runCatching { failedTab.destroy() }
+            if (!failedTab.isChromium) throw configurationFailure
             chromiumUnavailableForSession = true
 
             val detail = chromiumFailureText(configurationFailure)
@@ -1030,26 +1040,45 @@ open class MainActivity : AppCompatActivity() {
                 isUserGesture: Boolean
             ): Boolean {
                 if (!canOpenPagePopup(tab, isUserGesture)) return false
-                var child: BrowserTab? = null
-                return runCatching {
-                    val popupTab = BrowserTab(this@MainActivity, popup)
-                    child = popupTab
-                    tabs.add(popupTab)
-                    binding.tabHost.addView(popupTab)
-                    configureBrowserTab(popupTab)
-                    popupOpeners[popupTab] = PopupOpener(tab, shortcutMode, fullscreen)
-                    observeAuthorization(popupTab, url)
-                    selectTab(popupTab)
-                    // Cefrium already opened this popup with the original window as its opener.
-                    true
-                }.getOrElse {
-                    child?.let { closeTab(it, browserAlreadyClosing = true) }
-                    showPopupFailure(tab)
-                    false
+                val opener = PopupOpener(tab, shortcutMode, fullscreen)
+                pendingChromiumPopups.add(popup)
+                CrashDiagnostics.event(this@MainActivity, "Chromium 请求新窗口")
+                binding.root.post {
+                    if (!pendingChromiumPopups.remove(popup) || popup.isClosed()) return@post
+                    if (isFinishing || isDestroyed || tab !in tabs || !isActiveTab(tab)) {
+                        runCatching { popup.close() }
+                        return@post
+                    }
+                    var child: BrowserTab? = null
+                    runCatching {
+                        val popupTab = BrowserTab(this@MainActivity, popup)
+                        child = popupTab
+                        tabs.add(popupTab)
+                        binding.tabHost.addView(popupTab)
+                        popupOpeners[popupTab] = opener
+                        configureBrowserTab(popupTab)
+                        observeAuthorization(popupTab, url)
+                        pages.clear()
+                        selectTab(popupTab)
+                        CrashDiagnostics.event(this@MainActivity, "Chromium 新窗口已显示")
+                    }.onFailure {
+                        CrashDiagnostics.event(this@MainActivity, "Chromium 新窗口失败 " + it.javaClass.simpleName)
+                        if (child != null) closeTab(checkNotNull(child))
+                        else runCatching { if (!popup.isClosed()) popup.close() }
+                        if (isActiveTab(tab) && UrlTools.isHttpOrHttps(url) &&
+                            !WebAuthorization.isDiscordAuthorization(url) && WebAuthorization.returnTarget(url) == null
+                        ) {
+                            tab.loadUrl(url)
+                        } else {
+                            showPopupFailure(tab)
+                        }
+                    }
                 }
+                return true
             }
 
             override fun onCloseWindow(browser: CefriumBrowser, popup: CefriumBrowser) {
+                if (pendingChromiumPopups.remove(popup)) return
                 val page = tabs.firstOrNull { it.chromiumBrowser === popup } ?: return
                 binding.root.post {
                     if (!isDestroyed) closeTab(page, browserAlreadyClosing = true)
@@ -1327,20 +1356,32 @@ open class MainActivity : AppCompatActivity() {
             ): Boolean {
                 if (!canOpenPagePopup(tab, isUserGesture)) return false
                 val transport = resultMsg.obj as? WebView.WebViewTransport ?: return false
-                var child: BrowserTab? = null
-                return runCatching {
-                    val popupTab = createBrowserTab(forceLegacy = true)
-                    child = popupTab
-                    popupOpeners[popupTab] = PopupOpener(tab, shortcutMode, fullscreen)
-                    transport.webView = popupTab.webView
-                    selectTab(popupTab)
-                    resultMsg.sendToTarget()
-                    true
-                }.getOrElse {
-                    child?.let(::closeTab)
+                val opener = PopupOpener(tab, shortcutMode, fullscreen)
+                CrashDiagnostics.event(this@MainActivity, "WebView 请求新窗口")
+                val popupTab = runCatching { createBrowserTab(forceLegacy = true) }.getOrElse {
+                    CrashDiagnostics.event(this@MainActivity, "WebView 新窗口创建失败 " + it.javaClass.simpleName)
                     showPopupFailure(tab)
-                    false
+                    return false
                 }
+                popupOpeners[popupTab] = opener
+                transport.webView = popupTab.webView
+                binding.root.post {
+                    if (isDestroyed || isFinishing || popupTab !in tabs) return@post
+                    val openerStillActive = isActiveTab(tab) && browserVisible
+                    if (openerStillActive) runCatching {
+                        pages.clear()
+                        selectTab(popupTab)
+                        CrashDiagnostics.event(this@MainActivity, "WebView 新窗口已显示")
+                    }.onFailure {
+                        CrashDiagnostics.event(this@MainActivity, "WebView 新窗口显示失败 " + it.javaClass.simpleName)
+                    }
+                    runCatching { resultMsg.sendToTarget() }.onFailure {
+                        CrashDiagnostics.event(this@MainActivity, "WebView 新窗口连接失败 " + it.javaClass.simpleName)
+                        closeTab(popupTab)
+                        showPopupFailure(tab)
+                    }
+                }
+                return true
             }
 
             override fun onCloseWindow(window: WebView) {
@@ -1490,7 +1531,7 @@ open class MainActivity : AppCompatActivity() {
     private fun syncChromiumPageVisibility(activityVisible: Boolean = true) {
         val shouldShow = activityVisible && browserVisible
         tabs.forEach { tab ->
-            if (tab.isChromium) tab.setPageVisible(shouldShow && isActiveTab(tab))
+            if (tab.isChromium) runCatching { tab.setPageVisible(shouldShow && isActiveTab(tab)) }
         }
     }
 
@@ -2197,8 +2238,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun handleMainRendererGone(tab: BrowserTab, detail: RenderProcessGoneDetail): Boolean {
         val active = isActiveTab(tab)
-        val wasShortcut = shortcutMode
-        val wasFullscreen = fullscreen
+        CrashDiagnostics.event(this, if (detail.didCrash()) "WebView 渲染进程崩溃" else "WebView 渲染进程被回收")
         if (fileChooserPage === tab) cancelWebFileChooser()
         deferredLoads.remove(tab)
         val brokenUrl = tabUrls.remove(tab)
@@ -2208,36 +2248,36 @@ open class MainActivity : AppCompatActivity() {
         if (clearancePage === tab) clearancePage = null
         if (edgePage === tab) edgePage = null
         pages.forget(tab)
-        bridges.remove(tab)?.close()
+        bridges.remove(tab)?.let { bridge -> runCatching { bridge.close() } }
         (tab.parent as? ViewGroup)?.removeView(tab)
         runCatching { tab.destroy(rendererGone = true) }
-        if (active && !isFinishing && !isDestroyed && opener != null && opener.tab in tabs) {
-            returnToPopupOpener(opener)
-            Toast.makeText(this, "登录窗口已停止，可从原网页重新打开。", Toast.LENGTH_LONG).show()
+        if (!active) {
+            updateNavButtons()
             return true
         }
-        if (active && !isFinishing && !isDestroyed) {
-            browserVisible = false
-            if (brokenUrl == database.getLastUrl()) database.saveLastUrl("")
-            // Other views may share the failed renderer. Keep their callbacks independent.
-            activeWeb = createBrowserTab()
-            showHome()
-            if (!brokenUrl.isNullOrBlank() && UrlTools.isHttpOrHttps(brokenUrl)) {
-                val replacement = activeWeb
-                val message = if (detail.didCrash()) "这个页面的渲染进程异常退出。" else "系统回收了这个页面的渲染进程。"
-                binding.root.post {
-                    if (isFinishing || isDestroyed || browserVisible || activeWeb !== replacement) return@post
-                    MalDialog(this).setTitle("网页已停止显示").setMessage(message)
-                        .setPositiveButton("重新打开") { _, _ ->
-                            shortcutMode = wasShortcut
-                            fullscreen = wasFullscreen
-                            openUrl(brokenUrl)
-                        }
-                        .setNegativeButton("留在首页", null).show()
+
+        mainRendererGone = true
+        binding.root.post {
+            if (isFinishing || isDestroyed || !isActiveTab(tab)) return@post
+            if (opener != null && opener.tab in tabs) {
+                returnToPopupOpener(opener)
+                Toast.makeText(this, "外部网页窗口已停止，可从原网页重试。", Toast.LENGTH_LONG).show()
+            } else {
+                val replacement = tabs.lastOrNull() ?: runCatching { createBrowserTab(forceLegacy = true) }.getOrNull()
+                if (replacement == null) {
+                    Toast.makeText(this, "网页渲染进程已停止。", Toast.LENGTH_LONG).show()
+                    showHome()
+                    return@post
+                }
+                selectTab(replacement)
+                if (!brokenUrl.isNullOrBlank() && UrlTools.isHttpOrHttps(brokenUrl) && replacement.url.isNullOrBlank()) {
+                    tabUrls[replacement] = brokenUrl
+                    showNavigationError(replacement, brokenUrl, "网页渲染进程已停止，可重新打开。")
+                } else {
+                    Toast.makeText(this, "网页渲染进程已停止。", Toast.LENGTH_LONG).show()
                 }
             }
         }
-        updateNavButtons()
         return true
     }
 
@@ -2247,6 +2287,7 @@ open class MainActivity : AppCompatActivity() {
         errorCode: Int
     ) {
         if (tab !in tabs || isFinishing || isDestroyed) return
+        CrashDiagnostics.event(this, "Chromium 渲染进程停止 " + status + " / " + errorCode)
         if (fileChooserPage === tab) cancelWebFileChooser()
         denyPendingCefriumPermission(tab)
         if (clearancePage === tab) clearancePage = null
@@ -2681,6 +2722,7 @@ open class MainActivity : AppCompatActivity() {
     private fun removePopupState(tab: BrowserTab): PopupOpener? {
         authorizations.remove(tab)
         externalReturns.remove(tab)
+        pendingWebAppLinks.remove(tab)
         val opener = popupOpeners.remove(tab)
         popupOpeners.entries.removeAll { it.value.tab === tab }
         return opener
@@ -2714,6 +2756,7 @@ open class MainActivity : AppCompatActivity() {
     internal fun completeExternalBrowserReturn(url: String): Boolean {
         val tab = externalReturnTab(url) ?: return false
         externalReturns.remove(tab)
+        CrashDiagnostics.event(this, "授权已回到原标签")
         pages.clear()
         if (!isActiveTab(tab) || !browserVisible) selectTab(tab)
         tab.loadUrl(url)
@@ -2751,19 +2794,21 @@ open class MainActivity : AppCompatActivity() {
         if (isWeb) {
             if (!mainFrame) return false
             observeAuthorization(tab, url)
-            if (!userGesture || !method.equals("GET", true) || !isActiveTab(tab) || !browserVisible ||
+            if (!method.equals("GET", true) || !isActiveTab(tab) || !browserVisible ||
                 !url.startsWith("https:", true) || localSites.isLocalUrl(url) || WebAuthorization.isOAuthResponse(url)
             ) return false
             val auth = authorizationFor(tab)
             if (auth?.target?.matches(url) == true) return false
             if (WebAuthorization.isDiscordAuthorization(url)) {
-                if (auth == null || !isDefaultBrowser() || !hasVerifiedDiscordLink(url)) return false
-                return tryOpenWebAppLink(url, DISCORD_PACKAGE, tab, auth)
+                if ((!userGesture && !tab.wasRecentlyTouched(5_000L)) ||
+                    auth == null || !isDefaultBrowser() || !hasVerifiedDiscordLink(url)
+                ) return false
+                return queueWebAppLink(url, DISCORD_PACKAGE, tab, auth)
             }
-            if (auth != null || tab in popupOpeners) return false
+            if (!userGesture || auth != null || tab in popupOpeners) return false
             val currentHost = tab.url?.let { Uri.parse(it).host }
             if (currentHost.equals(Uri.parse(url).host, ignoreCase = true)) return false
-            return tryOpenWebAppLink(url, null, tab, null)
+            return queueWebAppLink(url, null, tab, null)
         }
 
         val scheme = Uri.parse(url).scheme?.lowercase(Locale.ROOT)
@@ -2795,6 +2840,23 @@ open class MainActivity : AppCompatActivity() {
         }.getOrDefault(false)
     }
 
+    private fun queueWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
+        if (Build.VERSION.SDK_INT < 30 || !binding.root.isAttachedToWindow) return false
+        if (pendingWebAppLinks[tab] == url) return true
+        pendingWebAppLinks[tab] = url
+        binding.root.post {
+            if (pendingWebAppLinks[tab] != url) return@post
+            pendingWebAppLinks.remove(tab)
+            if (isFinishing || isDestroyed || !isActiveTab(tab) || tab !in tabs || !browserVisible) return@post
+            CrashDiagnostics.event(this, "处理网页应用链接")
+            if (!tryOpenWebAppLink(url, preferredPackage, tab, auth)) {
+                CrashDiagnostics.event(this, "网页链接继续在原标签加载")
+                tab.loadUrl(url)
+            }
+        }
+        return true
+    }
+
     private fun tryOpenWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
         if (Build.VERSION.SDK_INT < 30) return false
         val uri = Uri.parse(url)
@@ -2804,6 +2866,7 @@ open class MainActivity : AppCompatActivity() {
             addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
         }
         if (!runCatching { startActivity(intent) }.isSuccess) return false
+        CrashDiagnostics.event(this, "外部应用已启动")
         val openedAt = android.os.SystemClock.elapsedRealtime()
         externalAppOpenedAt = openedAt
         if (auth != null) externalReturns[tab] = auth.copy(observedAt = openedAt)
@@ -2825,8 +2888,11 @@ open class MainActivity : AppCompatActivity() {
         }
         fun launch() {
             if (tab !in tabs || !isActiveTab(tab) || isFinishing || isDestroyed) return
+            CrashDiagnostics.event(this, "尝试打开外部应用")
             val opened = runCatching {
                 startActivity(link.viewIntent(DISCORD_PACKAGE))
+            }.onFailure {
+                CrashDiagnostics.event(this, "外部应用启动失败 " + it.javaClass.simpleName)
             }.isSuccess
             if (opened) {
                 val openedAt = android.os.SystemClock.elapsedRealtime()
@@ -2896,7 +2962,9 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         pages.clear()
-        val page = if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) activeWeb else createBrowserTab()
+        val page = if (!mainRendererGone && tabs.size == 1 && activeWeb in tabs &&
+            activeWeb.url == null && activeWeb !in tabUrls
+        ) activeWeb else createBrowserTab()
         tabUrls[page] = url
         selectTab(page)
         page.loadUrl(url)
@@ -2914,6 +2982,7 @@ open class MainActivity : AppCompatActivity() {
         }
         val stayImmersive = browserVisible && fullscreen
         activeWeb = page
+        mainRendererGone = false
         for (tab in tabs) tab.visibility = if (tab === page) View.VISIBLE else View.GONE
         runCatching { page.onResume() }
         if (deferredLoads.remove(page)) tabUrls[page]?.let(page::loadUrl)
@@ -3092,24 +3161,38 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun addPanel(fromTabs: Boolean = pages.screen == "tabs") {
-        pages.add(fromTabs, ::showTabs, ::newTab, { url ->
-            pickCategory { category ->
-                val old = database.getWebsiteByUrl(url)
-                if (old == null) {
-                    val metadata = siteMetadataRepository.get(url)
-                    val title = metadata?.title?.takeIf(String::isNotBlank)
-                        ?: SiteIdentityHelper.cleanDisplayName(null, url)
-                    database.upsertWebsite(SavedWebsite(title = title, url = url,
-                        iconPath = metadata?.iconLocalPath, category = category, createdAt = System.currentTimeMillis()))
-                } else database.updateWebsiteCategory(old.id, category)
-                currentCategory = category
-                showHome()
-                if (old == null || old.iconPath.isNullOrBlank()) resolveSavedIdentity(url)
-            }
+        pages.add(fromTabs, ::showTabs, ::newTab, ::detectWebsitePreview, { preview ->
+            pickCategory { category -> saveWebsitePreview(preview, category) }
         }, ::showLocalImportOptions, ::localMenu)
     }
+
+    private fun saveWebsitePreview(preview: WebsitePreview, category: String) {
+        if (!preview.completed || isDestroyed || isFinishing) return
+        val old = database.getWebsiteByUrl(preview.url)
+        val fallback = SiteIdentityHelper.cleanDisplayName(null, preview.url)
+        val title = old?.title?.takeUnless { it == fallback || it == Uri.parse(preview.url).host || it == preview.url }
+            ?: preview.title ?: fallback
+        val icon = if (SiteIconSources.isManuallySelected(old?.iconPath)) old?.iconPath else
+            preview.icon?.let { saveWebsiteIcon("site_" + UUID.randomUUID(), it) } ?: old?.iconPath
+        val site = old ?: SavedWebsite(title = title, url = preview.url, iconPath = null,
+            category = category, createdAt = System.currentTimeMillis())
+        if (database.upsertWebsite(site.copy(title = title, iconPath = icon, category = category)) < 0) {
+            Toast.makeText(this, "无法保存网页。", Toast.LENGTH_SHORT).show()
+            return
+        }
+        siteMetadataRepository.record(
+            preview.url, canonicalUrl = preview.finalUrl, title = preview.title,
+            iconLocalPath = icon, iconSource = if (preview.icon != null) "add_page" else null,
+            iconQuality = if (preview.icon != null) 85 else null,
+            metadataStatus = if (icon != null) "resolved" else "title-only"
+        )
+        currentCategory = category
+        showHome()
+    }
+
     private val localIndex by lazy { getSharedPreferences("local_site_entries", MODE_PRIVATE) }
     private val importWorker = Executors.newSingleThreadExecutor()
+    private val pendingLocalImports = mutableSetOf<LocalSites.Imported>()
     private var pendingImportMode = LocalSites.ImportMode.AUTO
     private val importPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) importDocument(uri, pendingImportMode)
@@ -3266,6 +3349,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun completeImportedSite(site: LocalSites.Imported, name: String, category: String) {
+        pendingLocalImports.add(site)
         val rootIndex = site.entries.firstOrNull {
             '/' !in it && (it.equals("index.html", true) || it.equals("index.htm", true))
         }
@@ -3281,12 +3365,14 @@ open class MainActivity : AppCompatActivity() {
                 .setItems(site.entries.toTypedArray()) { _, index ->
                     finishImport(site, site.entries[index], name, category)
                 }
+                .setNegativeButton("取消") { _, _ -> discardImport(site) }
                 .setOnCancelListener { discardImport(site) }
                 .show()
         }
     }
 
     private fun discardImport(site: LocalSites.Imported) {
+        pendingLocalImports.remove(site)
         Thread { site.folder.deleteRecursively() }.start()
     }
 
@@ -3629,16 +3715,28 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
+        val dialog = MalDialog(this).setTitle("导入预览")
+            .setMessage("正在读取网页名称和图标…")
+            .setNegativeButton("取消") { _, _ -> discardImport(site) }
+            .setOnCancelListener { discardImport(site) }
+            .show()
         importWorker.execute {
-            val identity = localMetadata(site.folder, entry, name.ifBlank { entry.substringAfterLast('/') })
-            val large = File(site.folder, entry).length() >= 8L * 1024 * 1024
+            val identity = runCatching {
+                localMetadata(site.folder, entry, name.ifBlank { entry.substringAfterLast('/') })
+            }.getOrNull()
             runOnUiThread {
-                if (isDestroyed || isFinishing) {
+                if (isDestroyed || isFinishing || site !in pendingLocalImports) return@runOnUiThread
+                if (identity == null) {
+                    dialog.dismiss()
                     discardImport(site)
+                    Toast.makeText(this, "无法读取本地文件。", Toast.LENGTH_SHORT).show()
                     return@runOnUiThread
                 }
                 val complete: (Bitmap?) -> Unit = { rendered ->
-                    saveImportedWebsite(site, entry, category, identity, rendered ?: identity.bitmap, large)
+                    if (!isFinishing && !isDestroyed && site in pendingLocalImports) {
+                        dialog.dismiss()
+                        showImportedWebsitePreview(site, entry, category, identity, rendered ?: identity.bitmap)
+                    }
                 }
                 val remoteIcon = identity.info?.iconCandidates?.firstOrNull()?.remoteUrl
                 when {
@@ -3650,61 +3748,84 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showImportedWebsitePreview(
+        site: LocalSites.Imported, entry: String, category: String, identity: LocalMetadataResult, bitmap: Bitmap?
+    ) {
+        val ui = MalUi(this)
+        val name = ui.field("网页名称").apply {
+            isSingleLine = true
+            setText(identity.title)
+        }
+        val card = ui.column().apply {
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            if (bitmap != null) addView(ImageView(this@MainActivity).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = "网站图标"
+                setImageBitmap(bitmap)
+            }, LinearLayout.LayoutParams(dp(56), dp(56)))
+            else ui.append(this, ui.label("未找到可用图标", 13))
+            ui.append(this, name, 8)
+            ui.append(this, ui.label(entry, 12), 6)
+        }
+        MalDialog(this).setTitle("导入预览").setView(card)
+            .setPositiveButton("保存到首页") { _, _ ->
+                saveImportedWebsite(site, entry, category, identity, bitmap,
+                    name.text.toString().trim().take(160).ifBlank { identity.title })
+            }
+            .setNegativeButton("取消") { _, _ -> discardImport(site) }
+            .setOnCancelListener { discardImport(site) }
+            .show()
+    }
+
     private fun saveImportedWebsite(
         site: LocalSites.Imported,
         entry: String,
         category: String,
         identity: LocalMetadataResult,
         bitmap: Bitmap?,
-        large: Boolean
+        title: String
     ) {
-        if (isDestroyed || isFinishing) {
-            discardImport(site)
-            return
-        }
-        val title = identity.title
+        if (isDestroyed || isFinishing || site !in pendingLocalImports) return
         val icon = saveWebsiteIcon("local_" + site.folder.name, bitmap)
         val url = site.url(entry)
-        val stored = runCatching {
+        val saved = runCatching {
             val selected = database.ensureCategory(category)
             check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
                 category = selected, createdAt = System.currentTimeMillis())) >= 0)
-            val info = identity.info
-            val firstIcon = info?.iconCandidates?.firstOrNull()
-            val iconReference = firstIcon?.dataUri
-                ?: firstIcon?.remoteUrl
-                ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
-            siteMetadataRepository.record(
-                url,
-                canonicalUrl = url,
-                startUrl = info?.startUrl,
-                scope = info?.scope,
-                title = title,
-                name = info?.name,
-                shortName = info?.shortName,
-                iconUrl = iconReference,
-                iconLocalPath = icon,
-                iconSource = info?.iconSource ?: "local_html",
-                iconQuality = if (icon != null) info?.iconQuality else null,
-                isLocalSite = true,
-                localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
-                localEntry = entry,
-                metadataStatus = if (icon != null) "resolved" else "icon-pending"
-            )
-            localIndex.edit().putString(url, title).apply()
             selected
         }
-        stored.onSuccess { selected ->
+        saved.onSuccess { selected ->
+            pendingLocalImports.remove(site)
+            localIndex.edit().putString(url, title).apply()
+            val info = identity.info
+            val firstIcon = info?.iconCandidates?.firstOrNull()
+            val iconReference = firstIcon?.dataUri ?: firstIcon?.remoteUrl
+                ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
+            runCatching {
+                siteMetadataRepository.record(
+                    url,
+                    canonicalUrl = url,
+                    startUrl = info?.startUrl,
+                    scope = info?.scope,
+                    title = title,
+                    name = info?.name,
+                    shortName = info?.shortName,
+                    iconUrl = iconReference,
+                    iconLocalPath = icon,
+                    iconSource = info?.iconSource ?: "local_html",
+                    iconQuality = if (icon != null) info?.iconQuality else null,
+                    isLocalSite = true,
+                    localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
+                    localEntry = entry,
+                    metadataStatus = if (icon != null) "resolved" else "title-only"
+                )
+            }
             currentCategory = selected
-            if (large) {
-                showHome()
-                MalDialog(this).setTitle("本地网页已保存").setMessage(title)
-                    .setPositiveButton("打开网页") { _, _ -> newTab(url) }
-                    .setNegativeButton("留在首页", null).show()
-            } else newTab(url)
+            showHome()
         }.onFailure {
-            discardImport(site)
-            Toast.makeText(this, "无法保存网页 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
+            if (icon != null) resolveStoredIcon(icon).delete()
+            Toast.makeText(this, "无法保存网页，请重试。", Toast.LENGTH_LONG).show()
+            showImportedWebsitePreview(site, entry, category, identity, bitmap)
         }
     }
 
@@ -3792,97 +3913,145 @@ open class MainActivity : AppCompatActivity() {
         }
 
         if (!savedIdentityRequests.add(url)) return
-        val probe = runCatching { WebView(this) }.getOrElse {
-            savedIdentityRequests.remove(url)
-            return
-        }
-        probes.add(probe)
-        probe.settings.apply {
-            allowFileAccess = false
-            allowContentAccess = false
-            javaScriptEnabled = true
-            domStorageEnabled = true
-        }
-        fun live() = !isDestroyed && !isFinishing && probe in probes
-        fun closeProbe(rendererGone: Boolean = false) {
-            if (!probes.remove(probe)) return
-            savedIdentityRequests.remove(url)
-            if (!rendererGone) probe.stopLoading()
-            probe.destroy()
-        }
-        var lastAutoTitle = original.title
-        var iconScore = 0
-        fun save(title: String?, bitmap: Bitmap?, finalUrl: String, score: Int) {
-            if (!live() || finalUrl != probe.url) return
-            val site = database.getWebsiteByUrl(url) ?: return
-            if (site.id != original.id) return
-            val resolved = if (autoTitle && site.title == lastAutoTitle) {
-                title?.takeIf { it.isNotBlank() }?.take(160) ?: site.title
-            } else site.title
-            val icon = if (bitmap != null && score >= iconScore && !SiteIconSources.isManuallySelected(site.iconPath)) {
-                saveWebsiteIcon("site_" + site.id, bitmap)?.also { iconScore = score }
-            } else null
-            val path = icon ?: site.iconPath
-            if (resolved != site.title || icon != null) {
-                database.upsertWebsite(site.copy(title = resolved, iconPath = path))
-                lastAutoTitle = resolved
-                if (!browserVisible) refreshHome()
-            }
-            siteMetadataRepository.record(
-                url,
-                canonicalUrl = finalUrl,
-                title = title?.takeIf(String::isNotBlank),
-                iconLocalPath = icon,
-                iconSource = if (icon != null) "add_page" else null,
-                iconQuality = if (icon != null) score else null,
-                metadataStatus = if (path != null) "resolved" else "title-only"
-            )
-        }
-        var requestedUrl: String? = null
-        fun readDocument(view: WebView, finalUrl: String) {
-            if (!live() || view.url != finalUrl || requestedUrl == finalUrl || !UrlTools.isHttpOrHttps(finalUrl)) return
-            requestedUrl = finalUrl
-            SiteIdentityHelper.requestPageMeta(view, finalUrl) { meta ->
-                if (live() && view.url == finalUrl) {
-                    save(meta.bestTitle, null, finalUrl, 0)
-                    SiteIdentityHelper.fetchBestBitmapForPage(view, meta.iconUrls, finalUrl) { bitmap ->
-                        if (bitmap != null) save(null, bitmap, finalUrl, 85)
+        detectWebsitePreview(url) { result ->
+            if (result.completed) {
+                savedIdentityRequests.remove(url)
+                val site = database.getWebsiteByUrl(url)
+                if (site != null && site.id == original.id) {
+                    val title = if (autoTitle && site.title == original.title) result.title ?: site.title else site.title
+                    val icon = if (SiteIconSources.isManuallySelected(site.iconPath)) null else
+                        result.icon?.let { saveWebsiteIcon("site_" + site.id, it) }
+                    if (title != site.title || icon != null) {
+                        database.upsertWebsite(site.copy(title = title, iconPath = icon ?: site.iconPath))
+                        siteMetadataRepository.record(url, canonicalUrl = result.finalUrl, title = result.title,
+                            iconLocalPath = icon, iconSource = if (icon != null) "add_page" else null,
+                            iconQuality = if (icon != null) 85 else null)
+                        if (!browserVisible) refreshHome()
                     }
                 }
             }
         }
-        probe.webChromeClient = object : WebChromeClient() {
-            override fun onReceivedTitle(view: WebView, title: String?) {
-                view.url?.let { save(title, null, it, 0) }
-            }
-            override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
-                view.url?.let { save(null, icon, it, 70) }
+    }
+
+    private fun detectWebsitePreview(url: String, onResult: (WebsitePreview) -> Unit): () -> Unit {
+        val probe = runCatching { WebView(this) }.getOrElse {
+            onResult(WebsitePreview(url, null, null, completed = true))
+            return {}
+        }
+        probes.add(probe)
+        val root = binding.root
+        var title: String? = null
+        var icon: Bitmap? = null
+        var finalUrl = url
+        var metadataSequence = 0
+        var requestedUrl: String? = null
+        var settled = false
+        fun live() = !isDestroyed && !isFinishing && probe in probes
+        fun report(completed: Boolean) {
+            if (!isDestroyed && !isFinishing) {
+                onResult(WebsitePreview(url, title, icon, completed, finalUrl))
             }
         }
-        probe.webViewClient = object : WebViewClient() {
-            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
-                localSites.response(request) ?: super.shouldInterceptRequest(view, request)
-
-            override fun onPageCommitVisible(view: WebView, finalUrl: String) = readDocument(view, finalUrl)
-
-            override fun onPageFinished(view: WebView, finalUrl: String) {
-                if (requestedUrl == finalUrl && iconScore == 0) requestedUrl = null
-                readDocument(view, finalUrl)
-            }
-
-            override fun onReceivedError(
-                view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError
-            ) {
-                if (request.isForMainFrame) view.post { closeProbe() }
-            }
-
-            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                closeProbe(rendererGone = true)
-                return true
+        fun closeProbe(rendererGone: Boolean) {
+            if (probes.remove(probe)) {
+                if (!rendererGone) runCatching { probe.stopLoading() }
+                runCatching { probe.destroy() }
             }
         }
-        runCatching { probe.loadUrl(url) }.onFailure { closeProbe() }
-        binding.root.postDelayed({ closeProbe() }, 15_000)
+        val finish = Runnable {
+            if (live() && !settled) {
+                settled = true
+                closeProbe(rendererGone = false)
+                report(completed = true)
+            }
+        }
+        val timeout = Runnable { finish.run() }
+        fun scheduleFinish(delay: Long) {
+            root.removeCallbacks(finish)
+            root.postDelayed(finish, delay)
+        }
+        fun updateTitle(candidate: String?) {
+            title = candidate?.trim()?.take(160)?.takeIf { value ->
+                value.isNotBlank() && value != android.net.Uri.parse(finalUrl).host &&
+                    value != finalUrl && value != SiteIdentityHelper.cleanDisplayName(null, finalUrl)
+            } ?: title
+        }
+        fun readDocument(view: WebView, address: String) {
+            if (!live() || view.url != address || requestedUrl == address || !UrlTools.isHttpOrHttps(address)) return
+            requestedUrl = address
+            finalUrl = address
+            SiteIdentityHelper.requestPageMeta(view, address) { meta ->
+                if (live() && view.url == address) {
+                    updateTitle(meta.bestTitle)
+                    report(completed = false)
+                    val sequence = ++metadataSequence
+                    SiteIdentityHelper.fetchBestBitmapForPage(view, meta.iconUrls, address) { bitmap ->
+                        if (live() && view.url == address && sequence == metadataSequence) {
+                            if (bitmap != null) icon = bitmap
+                            report(completed = false)
+                            scheduleFinish(if (icon != null) 800L else 1_200L)
+                        }
+                    }
+                }
+            }
+        }
+        val started = runCatching {
+            probe.settings.apply {
+                allowFileAccess = false
+                allowContentAccess = false
+                javaScriptEnabled = true
+                domStorageEnabled = true
+            }
+            probe.webChromeClient = object : WebChromeClient() {
+                override fun onReceivedTitle(view: WebView, value: String?) {
+                    if (!live()) return
+                    finalUrl = view.url ?: finalUrl
+                    updateTitle(value)
+                    report(completed = false)
+                }
+
+                override fun onReceivedIcon(view: WebView, value: Bitmap?) {
+                    if (!live() || value == null) return
+                    if (icon == null) icon = value
+                    report(completed = false)
+                }
+            }
+            probe.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    !UrlTools.isHttpOrHttps(request.url.toString())
+
+                override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                    localSites.response(request) ?: super.shouldInterceptRequest(view, request)
+
+                override fun onPageCommitVisible(view: WebView, address: String) = readDocument(view, address)
+
+                override fun onPageFinished(view: WebView, address: String) = readDocument(view, address)
+
+                override fun onReceivedError(
+                    view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError
+                ) {
+                    if (request.isForMainFrame) scheduleFinish(0L)
+                }
+
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    root.removeCallbacks(finish)
+                    root.removeCallbacks(timeout)
+                    CrashDiagnostics.event(this@MainActivity, "网页预览渲染进程停止")
+                    closeProbe(rendererGone = true)
+                    settled = true
+                    root.post { report(completed = true) }
+                    return true
+                }
+            }
+            probe.loadUrl(url)
+        }.isSuccess
+        if (started) root.postDelayed(timeout, 9_000L) else scheduleFinish(0L)
+        return {
+            settled = true
+            root.removeCallbacks(finish)
+            root.removeCallbacks(timeout)
+            closeProbe(rendererGone = false)
+        }
     }
 
     private fun notificationSettings() {

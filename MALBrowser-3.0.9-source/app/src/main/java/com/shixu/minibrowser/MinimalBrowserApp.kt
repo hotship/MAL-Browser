@@ -29,6 +29,7 @@ class MinimalBrowserApp : Application() {
             WebView.disableWebView()
             return
         }
+        CrashDiagnostics.install(this)
         // Must be configured before the first CefriumBrowser is created.
         CefriumRuntime.configure(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {

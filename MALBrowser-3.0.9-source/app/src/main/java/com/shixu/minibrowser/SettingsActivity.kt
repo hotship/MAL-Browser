@@ -70,6 +70,10 @@ class SettingsActivity : AppCompatActivity() {
             topMargin = MalUi(this@SettingsActivity).dp(8)
         })
         val ui = MalUi(this)
+        val diagnostics = ui.action("崩溃诊断").apply { setOnClickListener { CrashDiagnostics.show(this@SettingsActivity) } }
+        parent.addView(diagnostics, parent.indexOfChild(cache) + 1, android.widget.LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = ui.dp(8)
+        })
         val modes = android.widget.RadioGroup(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
         }
