@@ -171,6 +171,24 @@ class LocalIdentityTest {
         assertEquals("EVE Chat", info.shortName)
     }
 
+    @Test
+    fun scansMetadataAfterLargeInlineScriptInsideHead() {
+        val padding = "x".repeat(600 * 1024)
+        val html = write("large/index.html", """
+            <html><head>
+              <script>const largeInlinePayload = "$padding";</script>
+              <title>Large local app</title>
+              <link rel="icon" href="icons/app.png" type="image/png">
+            </head><body></body></html>
+        """.trimIndent())
+        val icon = write("large/icons/app.png", "png-placeholder")
+
+        val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
+
+        assertEquals("Large local app", info.title)
+        assertEquals(icon.canonicalFile, info.iconCandidates.first().file)
+    }
+
     private fun write(path: String, value: String): File {
         val file = File(root, path)
         file.parentFile?.mkdirs()
