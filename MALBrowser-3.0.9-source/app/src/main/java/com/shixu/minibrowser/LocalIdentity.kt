@@ -439,6 +439,7 @@ internal object LocalIdentity {
 
         var manifestName = ""
         var manifestShortName = ""
+        var manifestDisplay = ""
         var manifestStartUrl: String? = null
         var manifestScope: String? = null
         val manifestText = inlineManifestJson ?: manifestFile
@@ -449,6 +450,7 @@ internal object LocalIdentity {
                 val json = JSONObject(rawManifest)
                 manifestName = json.optString("name").trim()
                 manifestShortName = json.optString("short_name").trim()
+                manifestDisplay = json.optString("display").trim().lowercase()
                 manifestStartUrl = json.optString("start_url").trim().takeIf(String::isNotBlank)
                 manifestScope = json.optString("scope").trim().takeIf(String::isNotBlank)
                 val icons = json.optJSONArray("icons")
@@ -492,14 +494,17 @@ internal object LocalIdentity {
 
         val shortName = decodeEntities(manifestShortName).trim()
         val name = decodeEntities(manifestName).trim()
-        // Imported standalone/fullscreen PWAs should use their manifest app label
-        // rather than a page-specific <title> such as "App · iPhone".
-        val title = shortName.ifBlank {
-            name.ifBlank {
-                decodeEntities(appName).trim().ifBlank {
-                    decodeEntities(titleFromHtml).trim().ifBlank { fallback }
-                }
-            }
+        val htmlTitle = decodeEntities(titleFromHtml).trim()
+        val manifestAppLabel = shortName.ifBlank {
+            name.ifBlank { decodeEntities(appName).trim() }
+        }
+        // Use the manifest's app label for installed-style PWAs, but keep the page title
+        // for ordinary browser-mode sites that merely happen to publish a manifest.
+        val standalonePwa = manifestDisplay in setOf("standalone", "fullscreen", "minimal-ui")
+        val title = if (standalonePwa) {
+            manifestAppLabel.ifBlank { htmlTitle.ifBlank { fallback } }
+        } else {
+            htmlTitle.ifBlank { manifestAppLabel.ifBlank { fallback } }
         }.take(160)
 
         return Info(
