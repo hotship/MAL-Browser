@@ -70,6 +70,7 @@ import com.shixu.minibrowser.backup.SiteMigrationArchive
 import com.shixu.minibrowser.backup.FullArchiveActivity
 import com.cefrium.CefriumBrowser
 import com.cefrium.CefriumChromeClient
+import com.cefrium.CefriumContextMenu
 import com.cefrium.CefriumDownloadClient
 import com.cefrium.CefriumPermission
 import com.cefrium.CefriumPermissionRequest
@@ -335,7 +336,10 @@ open class MainActivity : AppCompatActivity() {
         cefriumBridges.forEach { (tab, bridge) ->
             tab.chromiumBrowser?.takeUnless { it.isClosed() }?.let(bridge::refreshNotificationState)
         }
-        if (!browserVisible) refreshHome()
+        if (!browserVisible) {
+            syncPinnedShortcutConfirmations(refresh = false)
+            refreshHome()
+        }
         applySystemUiMode()
         BackupScheduler.rescheduleAll(this)
         BackupManager.maybeRunAutomaticBackups(this)
@@ -947,6 +951,31 @@ open class MainActivity : AppCompatActivity() {
         })
 
         browser.setChromeClient(object : CefriumChromeClient {
+            override fun onContextMenu(browser: CefriumBrowser, menu: CefriumContextMenu): Boolean {
+                if (!isActiveTab(tab) || !browserVisible || isFinishing || isDestroyed) return false
+                if (!menu.isEditable && menu.selectionText.isNullOrBlank() && menu.linkUrl.isNullOrBlank()) {
+                    return false
+                }
+                val items = menu.items.filter { it.isEnabled && !it.label.isNullOrBlank() }
+                if (items.isEmpty()) return false
+                val labels = items.map {
+                    when (it.label.lowercase(Locale.ROOT)) {
+                        "cut" -> "剪切"
+                        "copy" -> "复制"
+                        "paste" -> "粘贴"
+                        "select all" -> "全选"
+                        "copy link", "copy link address" -> "复制链接"
+                        else -> it.label
+                    }
+                }
+                MalDialog(this@MainActivity).setItems(labels.toTypedArray()) { _, which ->
+                    if (!browser.isClosed() && isActiveTab(tab)) items[which].execute() else menu.cancel()
+                }.setNegativeButton("取消") { _, _ -> menu.cancel() }
+                    .setOnCancelListener { menu.cancel() }
+                    .show()
+                return true
+            }
+
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
                 if (isActiveTab(tab)) lastPageTitle = title
                 val pageUrl = browser.url ?: tabUrls[tab]
@@ -1507,6 +1536,10 @@ open class MainActivity : AppCompatActivity() {
         }
 
         val websites = database.getWebsites(currentCategory)
+        val desktopIcons = database.getConfirmedShortcuts().asReversed()
+            .filter { !it.iconPath.isNullOrBlank() }
+            .groupBy({ SiteIconSources.key(it.url) }, { checkNotNull(it.iconPath) })
+        val cachedIcons = database.siteMetadataIconPaths().mapKeys { SiteIconSources.key(it.key) }
         homeWebsites.clear()
         homeWebsites.addAll(websites)
 
@@ -1520,7 +1553,10 @@ open class MainActivity : AppCompatActivity() {
             val end = minOf(next + 12, websites.size)
             val start = System.nanoTime()
             while (next < end) {
-                binding.websiteList.addView(createWebsiteCard(websites[next++]))
+                val site = websites[next++]
+                val key = SiteIconSources.key(site.url)
+                val iconPaths = SiteIconSources.paths(site.iconPath, desktopIcons[key].orEmpty(), cachedIcons[key])
+                binding.websiteList.addView(createWebsiteCard(site, iconPaths))
                 if (System.nanoTime() - start >= 4_000_000L) break
             }
             if (next < websites.size) binding.websiteList.postOnAnimation { appendBatch() }
@@ -1599,7 +1635,7 @@ open class MainActivity : AppCompatActivity() {
         return bestIndex
     }
 
-    private fun createWebsiteCard(site: SavedWebsite): View {
+    private fun createWebsiteCard(site: SavedWebsite, iconPaths: List<String>): View {
         val columns = homeColumns()
         val iconSize = when (columns) {
             3 -> 68
@@ -1646,10 +1682,10 @@ open class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(dp(iconSize), dp(iconSize))
             setPadding(dp(5), dp(5), dp(5), dp(5))
             setBackgroundResource(R.drawable.bg_icon_tile)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            scaleType = ImageView.ScaleType.FIT_CENTER
             clipToOutline = true
         }
-        loadStoredIconInto(icon, site)
+        loadStoredIconInto(icon, site, iconPaths)
         content.addView(icon)
         content.addView(TextView(this).apply {
             text = site.title
@@ -1903,30 +1939,23 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun showBrowserMenu() {
-        val items = arrayOf("主页", "前进", "刷新", "添加到桌面", "保存到首页", "添加网页", "新建分类", "浏览器设置", "返回上一页", if (fullscreen || shortcutMode) "退出全屏" else "进入全屏", "复制选中文字", "粘贴到输入框", "网页通知", "获取/重新读取图标和名称")
-        val menu = if (fullscreen || shortcutMode) items + "收起底栏" else items
-        MalDialog(this)
-            .setTitle("网页菜单")
-            .setItems(menu) { _, which ->
-                when (which) {
-                    0 -> showHome()
-                    1 -> if (activeWeb.canGoForward()) activeWeb.goForward()
-                         else Toast.makeText(this, "没有可前进的页面。", Toast.LENGTH_SHORT).show()
-                    2 -> activeWeb.reload()
-                    3 -> showAddShortcutDialog()
-                    4 -> saveCurrentPageToLibrary()
-                    5 -> addPanel()
-                    8 -> if (activeWeb.canGoBack()) activeWeb.goBack() else showHome()
-                    9 -> setFullscreen(!(fullscreen || shortcutMode))
-                    10 -> copySelection()
-                    11 -> pasteIntoPage()
-                    12 -> notificationSettings()
-                    13 -> refreshCurrentPageIdentity()
-                    14 -> binding.browserHeader.visibility = View.GONE
-                    6 -> showAddCategoryDialog()
-                    7 -> startActivity(Intent(this, SettingsActivity::class.java))
-                }
-            }.show()
+        val expanded = fullscreen || shortcutMode
+        val items = mutableListOf<Pair<String, () -> Unit>>(
+            "主页" to ::showHome,
+            "刷新" to { activeWeb.reload() },
+            "添加到桌面" to ::showAddShortcutDialog,
+            "保存到首页" to ::saveCurrentPageToLibrary,
+            "添加网页" to { addPanel() },
+            "浏览器设置" to { startActivity(Intent(this, SettingsActivity::class.java)) },
+            "返回上一页" to { if (activeWeb.canGoBack()) activeWeb.goBack() else showHome() },
+            (if (expanded) "退出全屏" else "进入全屏") to { setFullscreen(!expanded) },
+            "网页通知" to ::notificationSettings,
+            "获取/重新读取图标和名称" to { refreshCurrentPageIdentity() }
+        )
+        if (expanded) items += "收起底栏" to { binding.browserHeader.visibility = View.GONE }
+        MalDialog(this).setTitle("网页菜单")
+            .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
+            .show()
     }
 
     private fun saveCurrentPageToLibrary() {
@@ -1938,18 +1967,20 @@ open class MainActivity : AppCompatActivity() {
         MalDialog(this)
             .setTitle("保存到哪个分类？")
             .setSingleChoiceItems(categories, 0) { dialog, which ->
-                val title = lastPageTitle.ifBlank { Uri.parse(url).host.orEmpty().ifBlank { "网页" } }
-                val iconPath = saveWebsiteIcon("site_${System.currentTimeMillis()}", lastFavicon ?: SiteIdentityHelper.createFallbackIcon(this, title, url))
-                database.upsertWebsite(
-                    SavedWebsite(
-                        title = title,
-                        url = url,
-                        iconPath = iconPath,
-                        category = categories[which],
-                        createdAt = System.currentTimeMillis(),
-                        lastOpenedAt = System.currentTimeMillis()
-                    )
-                )
+                val previous = database.getWebsiteByUrl(url)
+                val metadata = siteMetadataRepository.get(url)
+                val title = previous?.title ?: metadata?.title?.takeIf(String::isNotBlank)
+                    ?: lastPageTitle.ifBlank { SiteIdentityHelper.cleanDisplayName(null, url) }
+                val iconPath = previous?.iconPath?.takeIf(SiteIconSources::isManuallySelected)
+                    ?: metadata?.iconLocalPath?.takeIf { resolveStoredIcon(it).isFile }
+                    ?: lastFavicon?.let { saveWebsiteIcon("site_${System.currentTimeMillis()}", it) }
+                    ?: previous?.iconPath
+                val saved = previous ?: SavedWebsite(title = title, url = url, iconPath = null,
+                    category = categories[which], createdAt = System.currentTimeMillis())
+                database.upsertWebsite(saved.copy(
+                    iconPath = iconPath, category = categories[which], lastOpenedAt = System.currentTimeMillis()
+                ))
+                if (iconPath == null) resolveSavedIdentity(url)
                 dialog.dismiss()
                 Toast.makeText(this, "已保存到 ${categories[which]}", Toast.LENGTH_SHORT).show()
                 refreshHome()
@@ -2003,10 +2034,13 @@ open class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "当前桌面启动器不支持固定快捷方式。", Toast.LENGTH_LONG).show(); return
         }
         val shortcutId = "site_${UUID.randomUUID()}"
-        val iconPath = storedIconPath
-            ?: lastFavicon?.let { saveShortcutIcon(shortcutId, it) }
-            ?: database.getWebsiteByUrl(url)?.iconPath
-            ?: saveShortcutIcon(shortcutId, SiteIdentityHelper.createFallbackIcon(this, title, url))
+        val currentIcon = lastFavicon.takeIf { activeWeb.url?.let(SiteIconSources::key) == SiteIconSources.key(url) }
+        val iconPath = storedIconPath?.takeIf { resolveStoredIcon(it).isFile }
+            ?: currentIcon?.let { saveShortcutIcon(shortcutId, it) }
+            ?: siteMetadataRepository.get(url)?.iconLocalPath?.takeIf { resolveStoredIcon(it).isFile }
+            ?: database.getWebsiteByUrl(url)?.iconPath?.takeIf { resolveStoredIcon(it).isFile }
+            ?: saveBitmapToPrivateFolder("shortcut_icons", "fallback_$shortcutId.png",
+                SiteIdentityHelper.createFallbackIcon(this, title, url))
         val shortcut = WebsiteShortcut(
             id = 0,
             shortcutId = shortcutId,
@@ -2287,7 +2321,8 @@ open class MainActivity : AppCompatActivity() {
                     database.upsertWebsite(saved.copy(
                         title = if (localSites.isLocalUrl(url) && saved.title == localIndex.getString(url, null))
                             resolvedTitle else saved.title,
-                        iconPath = metadata.iconLocalPath ?: saved.iconPath
+                        iconPath = if (SiteIconSources.isManuallySelected(saved.iconPath)) saved.iconPath
+                            else metadata.iconLocalPath ?: saved.iconPath
                     ))
                 }
                 if (path != null && metadata.iconLocalPath == path) {
@@ -2334,30 +2369,29 @@ open class MainActivity : AppCompatActivity() {
         file.relativeTo(filesDir).path
     }.getOrNull()
 
-    private fun loadStoredIconInto(imageView: ImageView, site: SavedWebsite) {
-        val fallbackKey = "fallback:${site.url}"
+    private fun resolveStoredIcon(path: String): File =
+        File(path).let { if (it.isAbsolute) it else File(filesDir, path) }
+
+    private fun loadStoredIconInto(imageView: ImageView, site: SavedWebsite, iconPaths: List<String>) {
+        val fallbackKey = "fallback:${site.url}:${site.title}"
         val fallback = iconCache.get(fallbackKey) ?: SiteIdentityHelper.createFallbackIcon(this, site.title, site.url).also {
             iconCache.put(fallbackKey, it)
         }
-        val iconPath = site.iconPath
-        if (iconPath.isNullOrBlank()) {
-            imageView.setImageBitmap(fallback)
-            return
-        }
-        val file = File(iconPath).let { if (it.isAbsolute) it else File(filesDir, iconPath) }
-        val key = file.absolutePath + ":" + file.lastModified()
-        imageView.tag = key
-        iconCache.get(key)?.let {
-            imageView.setImageBitmap(it)
-            return
-        }
         imageView.setImageBitmap(fallback)
-        if (!file.isFile) return
+        if (iconPaths.isEmpty()) return
+        val token = Any()
+        imageView.tag = token
+        val size = dp(64)
         iconDecodeExecutor.execute {
-            val decoded = decodeIconSampled(file, dp(64), dp(64)) ?: return@execute
-            iconCache.put(key, decoded)
+            val bitmap = iconPaths.firstNotNullOfOrNull { path ->
+                val file = resolveStoredIcon(path)
+                val key = file.absolutePath + ":" + file.lastModified()
+                iconCache.get(key) ?: if (file.isFile) {
+                    decodeIconSampled(file, size, size)?.also { iconCache.put(key, it) }
+                } else null
+            } ?: return@execute
             runOnUiThread {
-                if (!isFinishing && !isDestroyed && imageView.tag == key) imageView.setImageBitmap(decoded)
+                if (!isFinishing && !isDestroyed && imageView.tag === token) imageView.setImageBitmap(bitmap)
             }
         }
     }
@@ -2376,12 +2410,12 @@ open class MainActivity : AppCompatActivity() {
         })
     }.getOrNull()
 
-    private fun syncPinnedShortcutConfirmations() {
+    private fun syncPinnedShortcutConfirmations(refresh: Boolean = true) {
         if (!ShortcutManagerHelper.isPinSupported(this)) return
-        val pinnedIds = ShortcutManagerHelper.pinnedIds(this)
-        database.getAllShortcuts()
-            .filter { !it.pinConfirmed && it.shortcutId in pinnedIds }
-            .forEach { database.markPinConfirmed(it.shortcutId) }
+        val pinnedIds = runCatching { ShortcutManagerHelper.pinnedIds(this) }.getOrDefault(emptySet())
+        val newlyConfirmed = database.getAllShortcuts().filter { !it.pinConfirmed && it.shortcutId in pinnedIds }
+        newlyConfirmed.forEach { database.markPinConfirmed(it.shortcutId) }
+        if (refresh && newlyConfirmed.isNotEmpty() && !browserVisible) refreshHome()
         // 某些 Android 启动器不会可靠地把仍然可用的桌面固定图标返回给 pinnedShortcuts。
         // 因此“查不到”不再被判定为失效，避免明明能打开却反复提示快捷方式不存在。
     }
@@ -2861,12 +2895,15 @@ open class MainActivity : AppCompatActivity() {
             pickCategory { category ->
                 val old = database.getWebsiteByUrl(url)
                 if (old == null) {
-                    database.upsertWebsite(SavedWebsite(title = Uri.parse(url).host ?: url, url = url,
-                        iconPath = null, category = category, createdAt = System.currentTimeMillis()))
-                    resolveSavedIdentity(url)
+                    val metadata = siteMetadataRepository.get(url)
+                    val title = metadata?.title?.takeIf(String::isNotBlank)
+                        ?: SiteIdentityHelper.cleanDisplayName(null, url)
+                    database.upsertWebsite(SavedWebsite(title = title, url = url,
+                        iconPath = metadata?.iconLocalPath, category = category, createdAt = System.currentTimeMillis()))
                 } else database.updateWebsiteCategory(old.id, category)
                 currentCategory = category
                 showHome()
+                if (old == null || old.iconPath.isNullOrBlank()) resolveSavedIdentity(url)
             }
         }, ::showLocalImportOptions, ::localMenu)
     }
@@ -3139,7 +3176,8 @@ open class MainActivity : AppCompatActivity() {
             ) title else saved.title
             database.upsertWebsite(saved.copy(
                 title = titleToStore,
-                iconPath = metadata.iconLocalPath ?: saved.iconPath
+                iconPath = if (SiteIconSources.isManuallySelected(saved.iconPath)) saved.iconPath
+                    else metadata.iconLocalPath ?: saved.iconPath
             ))
         }
         if (!accepted) return
@@ -3260,7 +3298,8 @@ open class MainActivity : AppCompatActivity() {
         if (saved != null) {
             database.upsertWebsite(saved.copy(
                 title = resolvedTitle.ifBlank { saved.title },
-                iconPath = metadata.iconLocalPath ?: saved.iconPath
+                iconPath = if (SiteIconSources.isManuallySelected(saved.iconPath)) saved.iconPath
+                            else metadata.iconLocalPath ?: saved.iconPath
             ))
         }
         database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
@@ -3302,7 +3341,7 @@ open class MainActivity : AppCompatActivity() {
             SiteIdentityHelper.requestPageMeta(web, url) { meta ->
                 if (!isCurrentPage(tab, url)) return@requestPageMeta
                 val title = meta.bestTitle.takeIf { it.isNotBlank() && it != "网页" } ?: localTitle
-                val candidates = (meta.iconUrls + localIconUrls).distinct()
+                val candidates = (localIconUrls + meta.iconUrls).distinct()
                 SiteIdentityHelper.fetchBestBitmapForPage(web, candidates, url) { bitmap ->
                     if (!isCurrentPage(tab, url)) return@fetchBestBitmapForPage
                     val resolved = bitmap ?: localBitmap
@@ -3361,7 +3400,8 @@ open class MainActivity : AppCompatActivity() {
 
     private data class LocalMetadataResult(
         val title: String,
-        val iconPath: String?,
+        val bitmap: Bitmap?,
+        val svgDataUrl: String?,
         val info: LocalIdentity.Info?
     )
 
@@ -3371,63 +3411,99 @@ open class MainActivity : AppCompatActivity() {
                 rootPath = folder.absolutePath,
                 entryPath = entry
             )
-        }.getOrNull() ?: return LocalMetadataResult(fallback, null, null)
+        }.getOrNull() ?: return LocalMetadataResult(fallback, null, null, null)
         val bitmap = decodeLocalIdentity(info)
-        return LocalMetadataResult(info.title, saveWebsiteIcon("local_" + folder.name, bitmap), info)
+        val svgCandidates = if (bitmap == null) info.iconCandidates else info.iconCandidates.take(1)
+        val svg = svgCandidates.firstNotNullOfOrNull { icon ->
+            icon.dataUri?.takeIf(SiteIdentityHelper::isSvgDataUri) ?: icon.file
+                ?.takeIf { it.extension.equals("svg", true) && it.length() in 1..380_000 }
+                ?.let { file ->
+                    runCatching {
+                        "data:image/svg+xml;base64," +
+                            android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP)
+                    }.getOrNull()
+                }
+        }
+        return LocalMetadataResult(info.title, bitmap, svg, info)
     }
 
     private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
         importWorker.execute {
-            val fallback = name.ifBlank { entry.substringAfterLast('/') }
-            val identity = localMetadata(site.folder, entry, fallback)
-            val title = identity.title
-            val icon = identity.iconPath
+            val identity = localMetadata(site.folder, entry, name.ifBlank { entry.substringAfterLast('/') })
             val large = File(site.folder, entry).length() >= 8L * 1024 * 1024
             runOnUiThread {
-                if (isDestroyed || isFinishing) { discardImport(site); return@runOnUiThread }
-                val url = site.url(entry)
-                val stored = runCatching {
-                    val selected = database.ensureCategory(category)
-                    check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
-                        category = selected, createdAt = System.currentTimeMillis())) >= 0)
-                    val info = identity.info
-                    val firstIcon = info?.iconCandidates?.firstOrNull()
-                    val iconReference = firstIcon?.dataUri
-                        ?: firstIcon?.remoteUrl
-                        ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
-                    siteMetadataRepository.record(
-                        url,
-                        canonicalUrl = url,
-                        startUrl = info?.startUrl,
-                        scope = info?.scope,
-                        title = title,
-                        name = info?.name,
-                        shortName = info?.shortName,
-                        iconUrl = iconReference,
-                        iconLocalPath = icon,
-                        iconSource = info?.iconSource ?: "local_html",
-                        iconQuality = if (icon != null) info?.iconQuality else null,
-                        isLocalSite = true,
-                        localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
-                        localEntry = entry,
-                        metadataStatus = if (icon != null) "resolved" else "icon-pending"
-                    )
-                    localIndex.edit().putString(url, title).apply()
-                    selected
-                }
-                stored.onSuccess { selected ->
-                    currentCategory = selected
-                    if (large) {
-                        showHome()
-                        MalDialog(this).setTitle("本地网页已保存").setMessage(title)
-                            .setPositiveButton("打开网页") { _, _ -> newTab(url) }
-                            .setNegativeButton("留在首页", null).show()
-                    } else newTab(url)
-                }.onFailure {
+                if (isDestroyed || isFinishing) {
                     discardImport(site)
-                    Toast.makeText(this, "无法保存网页 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
+                val complete: (Bitmap?) -> Unit = { rendered ->
+                    saveImportedWebsite(site, entry, category, identity, rendered ?: identity.bitmap, large)
+                }
+                val remoteIcon = identity.info?.iconCandidates?.firstOrNull()?.remoteUrl
+                when {
+                    identity.svgDataUrl != null -> SiteIdentityHelper.rasterizeInlineSvg(this, identity.svgDataUrl, complete)
+                    remoteIcon != null -> SiteIdentityHelper.fetchBestBitmapAsync(listOf(remoteIcon), referer = site.url(entry), onResult = complete)
+                    else -> complete(null)
                 }
             }
+        }
+    }
+
+    private fun saveImportedWebsite(
+        site: LocalSites.Imported,
+        entry: String,
+        category: String,
+        identity: LocalMetadataResult,
+        bitmap: Bitmap?,
+        large: Boolean
+    ) {
+        if (isDestroyed || isFinishing) {
+            discardImport(site)
+            return
+        }
+        val title = identity.title
+        val icon = saveWebsiteIcon("local_" + site.folder.name, bitmap)
+        val url = site.url(entry)
+        val stored = runCatching {
+            val selected = database.ensureCategory(category)
+            check(database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = icon,
+                category = selected, createdAt = System.currentTimeMillis())) >= 0)
+            val info = identity.info
+            val firstIcon = info?.iconCandidates?.firstOrNull()
+            val iconReference = firstIcon?.dataUri
+                ?: firstIcon?.remoteUrl
+                ?: firstIcon?.file?.let { runCatching { it.relativeTo(site.folder).invariantSeparatorsPath }.getOrNull() }
+            siteMetadataRepository.record(
+                url,
+                canonicalUrl = url,
+                startUrl = info?.startUrl,
+                scope = info?.scope,
+                title = title,
+                name = info?.name,
+                shortName = info?.shortName,
+                iconUrl = iconReference,
+                iconLocalPath = icon,
+                iconSource = info?.iconSource ?: "local_html",
+                iconQuality = if (icon != null) info?.iconQuality else null,
+                isLocalSite = true,
+                localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,
+                localEntry = entry,
+                metadataStatus = if (icon != null) "resolved" else "icon-pending"
+            )
+            localIndex.edit().putString(url, title).apply()
+            selected
+        }
+        stored.onSuccess { selected ->
+            currentCategory = selected
+            if (large) {
+                showHome()
+                MalDialog(this).setTitle("本地网页已保存").setMessage(title)
+                    .setPositiveButton("打开网页") { _, _ -> newTab(url) }
+                    .setNegativeButton("留在首页", null).show()
+            } else newTab(url)
+        }.onFailure {
+            discardImport(site)
+            Toast.makeText(this, "无法保存网页 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
         }
     }
 
@@ -3469,6 +3545,7 @@ open class MainActivity : AppCompatActivity() {
                             else database.upsertWebsite(SavedWebsite(title = title, url = url, iconPath = null, category = category, createdAt = System.currentTimeMillis()))
                             currentCategory = category
                             showHome()
+                            if (old?.iconPath.isNullOrBlank()) resolveSavedIdentity(url)
                         }
                         3 -> {
                             exportId = Uri.parse(url).host?.substringBefore('.')?.removeSuffix("-mal")
@@ -3490,89 +3567,121 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private val probes = mutableSetOf<WebView>()
+    private val savedIdentityRequests = mutableSetOf<String>()
+
     private fun resolveSavedIdentity(url: String) {
         val original = database.getWebsiteByUrl(url) ?: return
-        val cachedMetadata = siteMetadataRepository.get(url)
-        if (cachedMetadata != null) {
-            val fallbackTitle = SiteIdentityHelper.cleanDisplayName("", url)
-            val cachedTitle = cachedMetadata.title?.takeIf { it.isNotBlank() }
-            val title = if (original.title == fallbackTitle) cachedTitle ?: original.title else original.title
+        val cached = siteMetadataRepository.get(url)
+        val fallback = SiteIdentityHelper.cleanDisplayName(null, url)
+        val host = Uri.parse(url).host
+        val autoTitle = original.title == fallback || original.title == host || original.title == url ||
+            original.title == cached?.title
+        val rememberedIcon = cached?.iconLocalPath?.takeIf { resolveStoredIcon(it).isFile }
+        val cachedTitle = cached?.title?.takeIf(String::isNotBlank)
+        if (rememberedIcon != null && cachedTitle != null) {
             val updated = original.copy(
-                title = title,
-                iconPath = cachedMetadata.iconLocalPath ?: original.iconPath
+                title = if (autoTitle) cachedTitle else original.title,
+                iconPath = if (SiteIconSources.isManuallySelected(original.iconPath)) original.iconPath else rememberedIcon
             )
-            if (updated != original) database.upsertWebsite(updated)
-            if (!cachedMetadata.iconLocalPath.isNullOrBlank()) {
+            if (updated != original) {
+                database.upsertWebsite(updated)
                 if (!browserVisible) refreshHome()
-                return
             }
+            return
         }
-        val probe = WebView(this)
+
+        if (!savedIdentityRequests.add(url)) return
+        val probe = runCatching { WebView(this) }.getOrElse {
+            savedIdentityRequests.remove(url)
+            return
+        }
         probes.add(probe)
-        probe.settings.allowFileAccess = false
-        probe.settings.allowContentAccess = false
-        probe.settings.javaScriptEnabled = true
-        fun live() = !isDestroyed && probe in probes
-        fun save(title: String?, bitmap: Bitmap?) {
-            if (!live()) return
+        probe.settings.apply {
+            allowFileAccess = false
+            allowContentAccess = false
+            javaScriptEnabled = true
+            domStorageEnabled = true
+        }
+        fun live() = !isDestroyed && !isFinishing && probe in probes
+        fun closeProbe(rendererGone: Boolean = false) {
+            if (!probes.remove(probe)) return
+            savedIdentityRequests.remove(url)
+            if (!rendererGone) probe.stopLoading()
+            probe.destroy()
+        }
+        var lastAutoTitle = original.title
+        var iconScore = 0
+        fun save(title: String?, bitmap: Bitmap?, finalUrl: String, score: Int) {
+            if (!live() || finalUrl != probe.url) return
             val site = database.getWebsiteByUrl(url) ?: return
             if (site.id != original.id) return
-            val resolved = if (site.title == original.title) title?.takeIf { it.isNotBlank() } ?: site.title else site.title
-            val icon = bitmap?.let { saveWebsiteIcon("site_" + site.id, it) } ?: site.iconPath
-            database.upsertWebsite(site.copy(title = resolved, iconPath = icon))
-            if (!browserVisible) refreshHome()
+            val resolved = if (autoTitle && site.title == lastAutoTitle) {
+                title?.takeIf { it.isNotBlank() }?.take(160) ?: site.title
+            } else site.title
+            val icon = if (bitmap != null && score >= iconScore && !SiteIconSources.isManuallySelected(site.iconPath)) {
+                saveWebsiteIcon("site_" + site.id, bitmap)?.also { iconScore = score }
+            } else null
+            val path = icon ?: site.iconPath
+            if (resolved != site.title || icon != null) {
+                database.upsertWebsite(site.copy(title = resolved, iconPath = path))
+                lastAutoTitle = resolved
+                if (!browserVisible) refreshHome()
+            }
+            siteMetadataRepository.record(
+                url,
+                canonicalUrl = finalUrl,
+                title = title?.takeIf(String::isNotBlank),
+                iconLocalPath = icon,
+                iconSource = if (icon != null) "add_page" else null,
+                iconQuality = if (icon != null) score else null,
+                metadataStatus = if (path != null) "resolved" else "title-only"
+            )
         }
-        probe.webChromeClient = object : WebChromeClient() {
-            override fun onReceivedIcon(view: WebView, icon: Bitmap?) { if (icon != null) save(null, icon) }
-        }
-        probe.webViewClient = object : WebViewClient() {
-            override fun onPageFinished(view: WebView, finalUrl: String) {
-                if (!live() || view.url != finalUrl) return
-                SiteIdentityHelper.requestPageMeta(view, finalUrl) { meta ->
-                    if (live() && view.url == finalUrl) {
-                        save(meta.bestTitle, null)
-                        SiteIdentityHelper.fetchBestBitmapForPage(view, meta.iconUrls, finalUrl) { bitmap -> if (bitmap != null) save(null, bitmap) }
+        var requestedUrl: String? = null
+        fun readDocument(view: WebView, finalUrl: String) {
+            if (!live() || view.url != finalUrl || requestedUrl == finalUrl || !UrlTools.isHttpOrHttps(finalUrl)) return
+            requestedUrl = finalUrl
+            SiteIdentityHelper.requestPageMeta(view, finalUrl) { meta ->
+                if (live() && view.url == finalUrl) {
+                    save(meta.bestTitle, null, finalUrl, 0)
+                    SiteIdentityHelper.fetchBestBitmapForPage(view, meta.iconUrls, finalUrl) { bitmap ->
+                        if (bitmap != null) save(null, bitmap, finalUrl, 85)
                     }
                 }
             }
+        }
+        probe.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                view.url?.let { save(title, null, it, 0) }
+            }
+            override fun onReceivedIcon(view: WebView, icon: Bitmap?) {
+                view.url?.let { save(null, icon, it, 70) }
+            }
+        }
+        probe.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
+                localSites.response(request) ?: super.shouldInterceptRequest(view, request)
+
+            override fun onPageCommitVisible(view: WebView, finalUrl: String) = readDocument(view, finalUrl)
+
+            override fun onPageFinished(view: WebView, finalUrl: String) {
+                if (requestedUrl == finalUrl && iconScore == 0) requestedUrl = null
+                readDocument(view, finalUrl)
+            }
+
+            override fun onReceivedError(
+                view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError
+            ) {
+                if (request.isForMainFrame) view.post { closeProbe() }
+            }
+
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                probes.remove(view)
-                view.destroy()
+                closeProbe(rendererGone = true)
                 return true
             }
         }
-        probe.loadUrl(url)
-        binding.root.postDelayed({ if (probes.remove(probe)) { probe.stopLoading(); probe.destroy() } }, 15000)
-    }
-
-    private fun copySelection() {
-        val page = activeWeb
-        page.evaluateJavascript("""(function(){
-            var e = document.activeElement;
-            if (e && e.type === 'password') return '';
-            if (e && typeof e.selectionStart === 'number') return e.value.slice(e.selectionStart,e.selectionEnd);
-            return String(window.getSelection() || '');
-        })()""") { raw ->
-            if (activeWeb !== page || isDestroyed) return@evaluateJavascript
-            val text = runCatching { JSONArray("[" + raw + "]").getString(0) }.getOrDefault("")
-            if (text.isNotEmpty()) getSystemService(android.content.ClipboardManager::class.java)
-                .setPrimaryClip(ClipData.newPlainText("网页选区", text))
-            else Toast.makeText(this, "请先在网页中选中文字", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun pasteIntoPage() {
-        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
-        val text = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
-        val page = activeWeb
-        if (text.isNullOrEmpty()) {
-            Toast.makeText(this, "剪贴板中没有文本", Toast.LENGTH_SHORT).show()
-            return
-        }
-        page.requestPageFocus()
-        val connection = page.createPageInputConnection(EditorInfo())
-        if (connection == null || !connection.commitText(text, 1))
-            Toast.makeText(this, "请先点选网页输入框", Toast.LENGTH_SHORT).show()
+        runCatching { probe.loadUrl(url) }.onFailure { closeProbe() }
+        binding.root.postDelayed({ closeProbe() }, 15_000)
     }
 
     private fun notificationSettings() {

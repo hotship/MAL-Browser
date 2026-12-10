@@ -211,7 +211,7 @@ class SiteTestActivity : AppCompatActivity() {
         val url = testedUrl ?: return
         val finalTitle = binding.siteNameInput.text?.toString()?.trim().orEmpty()
             .ifBlank { lastTitle.ifBlank { Uri.parse(url).host.orEmpty().ifBlank { "网页" } } }
-        val iconPath = saveIcon(customIcon ?: lastIcon ?: SiteIdentityHelper.createFallbackIcon(this, finalTitle, url))
+        val iconPath = saveIcon(customIcon ?: lastIcon, customIcon != null)
         database.upsertWebsite(
             SavedWebsite(
                 title = finalTitle,
@@ -268,11 +268,12 @@ class SiteTestActivity : AppCompatActivity() {
         }
     }
 
-    private fun saveIcon(bitmap: Bitmap?): String? {
+    private fun saveIcon(bitmap: Bitmap?, custom: Boolean): String? {
         if (bitmap == null) return null
         return runCatching {
             val dir = File(filesDir, "website_icons").apply { mkdirs() }
-            val file = File(dir, "tested_${System.currentTimeMillis()}.png")
+            val prefix = if (custom) "custom_" else "site_"
+            val file = File(dir, prefix + System.currentTimeMillis() + ".png")
             FileOutputStream(file).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
             file.relativeTo(filesDir).path
         }.getOrNull()

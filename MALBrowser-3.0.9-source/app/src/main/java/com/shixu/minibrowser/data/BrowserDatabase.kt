@@ -555,6 +555,15 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         return entries.mapNotNull { it.second }
     }
 
+    fun siteMetadataIconPaths(): Map<String, String> {
+        val icons = mutableMapOf<String, String>()
+        readableDatabase.query("site_metadata", arrayOf("site_key", "icon_local_path"), "icon_local_path IS NOT NULL",
+            null, null, null, null).use { rows ->
+            while (rows.moveToNext()) icons[rows.getString(0)] = rows.getString(1)
+        }
+        return icons
+    }
+
     fun referencedSiteMetadataIcons(): Set<String> {
         val icons = mutableSetOf<String>()
         readableDatabase.query("site_metadata", arrayOf("icon_local_path"), "icon_local_path IS NOT NULL",
