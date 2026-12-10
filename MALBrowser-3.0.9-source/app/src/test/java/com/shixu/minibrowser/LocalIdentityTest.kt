@@ -78,7 +78,7 @@ class LocalIdentityTest {
     }
 
     @Test
-    fun traversalAndRemoteIconsAreNeverResolvedAsLocalFiles() {
+    fun traversalIsRejectedButExplicitRemoteIconsAreRetainedAsUrls() {
         val html = write("index.html", """
             <html><head>
               <link rel="icon" href="../outside.png">
@@ -88,7 +88,8 @@ class LocalIdentityTest {
 
         val info = LocalIdentity.read(root, html.relativeTo(root).invariantSeparatorsPath, "fallback")
 
-        assertTrue(info.iconCandidates.isEmpty())
+        assertFalse(info.iconCandidates.any { it.file != null })
+        assertEquals("https://evil.example/favicon.png", info.iconCandidates.single().remoteUrl)
     }
 
     @Test
