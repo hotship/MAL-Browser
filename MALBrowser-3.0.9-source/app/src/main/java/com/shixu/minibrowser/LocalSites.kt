@@ -33,9 +33,7 @@ internal class LocalSites(private val root: File) {
         val base = runCatching { root.canonicalFile }.getOrNull() ?: return null
         val folder = runCatching { File(root, id).canonicalFile }.getOrNull() ?: return null
         if (!folder.isDirectory || !folder.path.startsWith(base.path + File.separator)) return null
-        val relative = Uri.decode(uri.encodedPath.orEmpty()).trimStart('/').ifBlank { "index.html" }
-        val entry = runCatching { File(folder, relative).canonicalFile }.getOrNull() ?: return null
-        if (!entry.isFile || !entry.path.startsWith(folder.path + File.separator)) return null
+        val entry = resolveSiteFile(folder, uri.path.orEmpty()) ?: return null
         val relativeEntry = entry.relativeTo(folder).invariantSeparatorsPath
         return runCatching {
             LocalIdentity.read(folder, relativeEntry, fallback).copy(
@@ -107,6 +105,16 @@ internal class LocalSites(private val root: File) {
     data class Imported(val folder: File, val entries: List<String>) {
         fun url(entry: String): String = Uri.Builder().scheme("https")
             .authority(folder.name + "-mal.invalid").path("/" + entry).build().toString()
+
+        fun defaultEntry(chooseEntry: Boolean): String? {
+            entries.singleOrNull()?.let { return it }
+            if (chooseEntry) return null
+            val indexes = entries.filter {
+                val name = it.substringAfterLast('/')
+                name.equals("index.html", true) || name.equals("index.htm", true)
+            }
+            return indexes.firstOrNull { '/' !in it } ?: indexes.singleOrNull()
+        }
     }
 
     fun import(input: InputStream, name: String, progress: (Long) -> Unit = {}): Imported =
@@ -398,8 +406,7 @@ internal class LocalSites(private val root: File) {
         if (!hostPattern.matches(host)) return null
         fun missing() = WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), null)
         val folder = File(root, host.substringBefore('.').removeSuffix("-mal"))
-        val file = File(folder, uri.path.orEmpty().trimStart('/')).canonicalFile
-        if (!file.path.startsWith(folder.canonicalPath + File.separator) || !file.isFile) return missing()
+        val file = resolveSiteFile(folder, uri.path.orEmpty()) ?: return missing()
         val mime = when (file.extension.lowercase()) {
             "js", "mjs", "cjs" -> "application/javascript"
             "css" -> "text/css"
@@ -444,23 +451,12 @@ internal class LocalSites(private val root: File) {
 
     private class CefriumLocalSiteServer(folder: File) : CefriumContentServer {
         private val base = folder.canonicalFile
-        private val basePrefix = base.path + File.separator
 
         override fun serve(request: CefriumContentRequest): CefriumContentResponse {
             val encodedPath = request.path.orEmpty().substringBefore('?').substringBefore('#')
-            val decoded = runCatching { Uri.decode(encodedPath) }.getOrNull() ?: return notFound("invalid URL encoding")
-            val raw = decoded.replace('\\', '/').trimStart('/')
-            val trimmed = raw.trimEnd('/')
-            val relative = if (trimmed.isBlank()) "index.html" else trimmed
-            val parts = relative.split('/')
-            if (relative.length > 2048 || relative.any { it.code == 0 } ||
-                parts.any { it.isBlank() || it == "." || it == ".." }
-            ) return notFound("unsafe path: " + relative)
-
-            val candidate = runCatching { File(base, relative).canonicalFile }.getOrNull()
-                ?: return notFound("cannot resolve path: " + relative)
-            val file = if (candidate.isDirectory) File(candidate, "index.html").canonicalFile else candidate
-            if (!file.isFile || !file.path.startsWith(basePrefix)) return notFound("missing or out-of-root file: " + relative)
+            val decoded = Uri.decode(encodedPath)
+            val file = resolveSiteFile(base, decoded) ?: return notFound("missing file: " + decoded)
+            val relative = file.relativeTo(base).invariantSeparatorsPath
 
             val extension = file.extension.lowercase()
             val mime = when (extension) {
@@ -468,7 +464,7 @@ internal class LocalSites(private val root: File) {
                 "css" -> "text/css"
                 "html", "htm" -> "text/html"
                 "json" -> "application/json"
-            "webmanifest" -> "application/manifest+json"
+                "webmanifest" -> "application/manifest+json"
                 "wasm" -> "application/wasm"
                 "svg" -> "image/svg+xml"
                 "mp4", "m4v" -> "video/mp4"
@@ -558,6 +554,22 @@ internal class LocalSites(private val root: File) {
     }
 
     companion object {
+        internal fun resolveSiteFile(folder: File, decodedPath: String): File? = runCatching {
+            val relative = decodedPath.replace('\\', '/').trim('/')
+            if (relative.length > MAX_IMPORT_PATH_LENGTH || relative.any { it.code == 0 } ||
+                relative.split('/').any { it == "." || it == ".." }
+            ) return null
+            val base = folder.canonicalFile
+            val prefix = base.path + File.separator
+            val candidate = File(base, relative).canonicalFile
+            if (candidate != base && !candidate.path.startsWith(prefix)) return null
+            if (candidate.isFile) return candidate
+            if (!candidate.isDirectory) return null
+            sequenceOf("index.html", "index.htm")
+                .map { File(candidate, it).canonicalFile }
+                .firstOrNull { it.isFile && it.path.startsWith(prefix) }
+        }.getOrNull()
+
         private const val MAX_IMPORT_BYTES = 1024L * 1024L * 1024L
         private const val MAX_IMPORT_ENTRIES = 8192
         private const val MAX_IMPORT_PATH_LENGTH = 2048

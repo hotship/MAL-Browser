@@ -3,6 +3,7 @@ package com.shixu.minibrowser
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -37,6 +38,7 @@ class LocalSitesImportTest {
         )
 
         assertEquals(listOf("index.html"), imported.entries)
+        assertEquals("index.html", imported.defaultEntry(chooseEntry = true))
         assertTrue(File(imported.folder, "index.html").isFile)
         assertEquals("body{color:#333}", File(imported.folder, "assets/site.css").readText())
         assertEquals("window.demoLoaded=true", File(imported.folder, "assets/app.js").readText())
@@ -60,6 +62,28 @@ class LocalSitesImportTest {
         assertEquals("index.html", imported.entries.first())
         assertTrue(imported.entries.contains("pages/help.html"))
         assertEquals("window.ready=true", File(imported.folder, "assets/app.js").readText())
+    }
+
+    @Test
+    fun zipEntrySelectionKeepsNestedPagesAndSharedAssetsOnTheSameSite() {
+        val archive = zip(
+            "site/index.html" to "<html><title>Landing page</title></html>",
+            "site/pages/入口/index.htm" to """
+                <html><link rel="stylesheet" href="../../assets/site.css">
+                <script type="module" src="/assets/app.mjs"></script></html>
+            """.trimIndent(),
+            "site/assets/site.css" to "body{margin:0}",
+            "site/assets/app.mjs" to "window.zipLoaded=true"
+        )
+        val imported = LocalSites(root).import(ByteArrayInputStream(archive), "site.zip", LocalSites.ImportMode.ZIP)
+
+        assertNull(imported.defaultEntry(chooseEntry = true))
+        assertEquals("index.html", imported.defaultEntry(chooseEntry = false))
+        assertTrue(imported.entries.contains("pages/入口/index.htm"))
+        assertEquals("index.htm", LocalSites.resolveSiteFile(imported.folder, "/pages/入口/")?.name)
+        assertEquals("body{margin:0}", LocalSites.resolveSiteFile(imported.folder, "/assets/site.css")?.readText())
+        assertEquals("window.zipLoaded=true", LocalSites.resolveSiteFile(imported.folder, "/assets/app.mjs")?.readText())
+        assertNull(LocalSites.resolveSiteFile(imported.folder, "/../assets/app.mjs"))
     }
 
     @Test
