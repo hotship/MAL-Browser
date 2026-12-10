@@ -129,7 +129,7 @@ class LocalIdentityTest {
 
     @Test
     fun manifestRemoteCdnIconIsKeptAndPwaShortNameWins() {
-        val iconUrl = "https://tc-new.z.wiki/autoupload/example/IMG_8042.jpeg"
+        val iconUrl = "https://tc-new.z.wiki/autoupload/Lps16m1XQxemt1c-RRKmtdiO_OyvX7mIgxFBfDMDErs/20260319/uejv/247X247/IMG_8042.jpeg"
         val html = write("pwa/index.html", """
             <html><head>
               <title>景叙·iPhone</title>
@@ -160,7 +160,7 @@ class LocalIdentityTest {
         val html = write("eve/index.html", """
             <html><head>
               <title>EVE Chat</title>
-              <link rel="manifest" href="data:application/json,%7B%22name%22%3A%22EVE%20Chat%22%2C%22short_name%22%3A%22EVE%20Chat%22%2C%22display%22%3A%22fullscreen%22%7D">
+              <link rel="manifest" href="data:application/json,{%22name%22:%22EVE%20Chat%22,%22short_name%22:%22EVE%20Chat%22,%22description%22:%22%E4%BD%A0%E7%9A%84%E4%B8%93%E5%B1%9E%E8%99%9A%E6%8B%9F%E8%81%8A%E5%A4%A9%E5%99%A8%E5%BA%94%E7%94%A8%22,%22start_url%22:%22index.html%22,%22display%22:%22fullscreen%22,%22background_color%22:%22%23ffffffff%22,%22theme_color%22:%22%23ffffffff%22}">
             </head></html>
         """.trimIndent())
 
