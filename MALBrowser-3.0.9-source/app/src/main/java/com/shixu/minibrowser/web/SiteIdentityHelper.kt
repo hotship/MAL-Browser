@@ -404,7 +404,15 @@ object SiteIdentityHelper {
             // This avoids relying on CEF's image-download callback for cross-origin CDNs.
             if (isRemoteHttpUrl(candidate) && !isSvgCandidate(candidate)) {
                 fetchBestBitmapAsync(listOf(candidate), userAgent = null, referer = pageUrl) { bitmap ->
-                    if (bitmap != null) finish(bitmap) else tryNext()
+                    if (bitmap != null) {
+                        finish(bitmap)
+                    } else {
+                        runCatching {
+                            browser.downloadImage(candidate, 192) { _, browserBitmap ->
+                                if (browserBitmap != null) finish(browserBitmap) else tryNext()
+                            }
+                        }.onFailure { tryNext() }
+                    }
                 }
                 return
             }
