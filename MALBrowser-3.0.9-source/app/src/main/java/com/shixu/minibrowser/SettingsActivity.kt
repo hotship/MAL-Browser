@@ -52,7 +52,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.showStatusBarSwitch.isChecked = BrowserPrefs.showStatusBarInShortcut(this)
         binding.homeColumnsButton.text = "首页每排网页：${BrowserPrefs.homeColumns(this)} 个"
         binding.desktopModeSwitch.isChecked = BrowserPrefs.desktopMode(this)
-        binding.chromiumEngineSwitch.isChecked = BrowserPrefs.chromiumEngineEnabled(this)
         binding.webNotificationsSwitch.isChecked = BrowserPrefs.webNotifications(this)
         binding.keepAliveSwitch.isChecked = BrowserPrefs.keepAlive(this)
         binding.currentVersionText.text = "当前版本 ${BuildConfig.VERSION_NAME} · versionCode ${BuildConfig.VERSION_CODE}"
@@ -183,18 +182,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.desktopModeSwitch.setOnCheckedChangeListener { _, checked ->
             BrowserPrefs.setDesktopMode(this, checked)
             Toast.makeText(this, "重新打开网页后生效。", Toast.LENGTH_SHORT).show()
-        }
-        binding.chromiumEngineSwitch.setOnCheckedChangeListener { _, checked ->
-            BrowserPrefs.setChromiumEngineEnabled(this, checked)
-            if (checked) {
-                MalDialog(this)
-                    .setTitle("已启用内置 Chromium")
-                    .setMessage("新打开的标签将使用 MAL 内置 Chromium。已接入普通 HTTP 下载（使用 Chromium 当前站点 Cookie）、本地导入网页资源服务，以及相机、麦克风、位置和通知权限询问。Chromium 网站数据与旧 WebView 分开，首次使用可能需要重新登录；旧数据不会被替换或删除，遇到问题可关闭此开关回退。当前仍需真机验证。")
-                    .setPositiveButton("知道了", null)
-                    .show()
-            } else {
-                Toast.makeText(this, "新标签将恢复使用系统 WebView；已打开的 Chromium 标签不会被强制关闭。", Toast.LENGTH_LONG).show()
-            }
         }
         binding.webNotificationsSwitch.setOnCheckedChangeListener { _, checked ->
             BrowserPrefs.setWebNotifications(this, checked)

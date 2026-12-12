@@ -57,6 +57,11 @@ internal class BrowserPages(private val host: FrameLayout) {
     fun trimPreviews() { thumbnails.evictAll() }
     fun forget(page: BrowserTab) { thumbnails.remove(page) }
     fun clear() {
+        discardLocal?.invoke()
+        discardLocal = null
+        localFields = null
+        localStatus = null
+        localSave = null
         cancelWebsitePreview?.invoke()
         cancelWebsitePreview = null
         surface?.let {
@@ -91,12 +96,68 @@ internal class BrowserPages(private val host: FrameLayout) {
         return panel
     }
 
+    private inner class IdentityFields(
+        column: LinearLayout,
+        pick: (LinearLayout, ImageView, (Bitmap) -> Unit) -> Unit
+    ) {
+        val name = ui.field("输入网页名称")
+        private val image = ImageView(context)
+        var customImage: Bitmap? = null
+            private set
+        private var editing = false
+        private var manualName = false
+
+        init {
+            ui.append(column, ui.label("网页名称", 14, true), 12)
+            ui.append(column, name, 6)
+            ui.append(column, ui.label("网站图标", 14, true), 12)
+            image.contentDescription = "网站图标预览"
+            image.scaleType = ImageView.ScaleType.FIT_CENTER
+            image.background = ui.shape(ui.gray, 12)
+            column.addView(image, LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)))
+            pick(column, image) { customImage = it }
+            name.doAfterTextChanged { if (!editing) manualName = true }
+        }
+
+        fun suggest(title: String?, icon: Bitmap?) {
+            if (!manualName) {
+                editing = true
+                name.setText(title.orEmpty())
+                editing = false
+            }
+            if (customImage == null) {
+                if (icon == null) image.setImageResource(android.R.drawable.ic_menu_gallery)
+                else image.setImageBitmap(icon)
+            }
+        }
+    }
+
+    private var localFields: IdentityFields? = null
+    private var localSave: Button? = null
+    private var localStatus: TextView? = null
+    private var discardLocal: (() -> Unit)? = null
+
+    fun prepareLocal(entry: String, title: String, discard: () -> Unit, save: (String, Bitmap?) -> Unit) {
+        val fields = localFields ?: run { discard(); return }
+        discardLocal?.invoke()
+        discardLocal = discard
+        fields.suggest(title, null)
+        localStatus?.text = entry
+        localSave?.apply {
+            isEnabled = true
+            setOnClickListener { save(fields.name.text.toString().trim(), fields.customImage) }
+        }
+    }
+
+    fun suggestLocal(title: String, icon: Bitmap?) { localFields?.suggest(title, icon) }
+
     fun add(
         fromTabs: Boolean,
         returnTabs: () -> Unit,
         open: (String) -> Unit,
         detect: (String, (WebsitePreview) -> Unit) -> (() -> Unit),
-        save: (WebsitePreview) -> Unit,
+        pickIcon: (LinearLayout, ImageView, (Bitmap) -> Unit) -> Unit,
+        save: (WebsitePreview, String, Bitmap?) -> Unit,
         importFile: () -> Unit,
         localLibrary: () -> Unit
     ) {
@@ -116,25 +177,10 @@ internal class BrowserPages(private val host: FrameLayout) {
         addFromTabs = fromTabs
         ui.append(column, url, 8)
 
-        val preview = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = ui.shape(ui.gray, 16)
-            setPadding(ui.dp(12), ui.dp(12), ui.dp(12), ui.dp(12))
-            visibility = View.GONE
-        }
-        val image = ImageView(context).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "网站图标"
-        }
-        preview.addView(image, LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)))
-        val labels = ui.column().apply { setPadding(ui.dp(12), 0, 0, 0) }
-        val title = ui.label("", 15, true)
+        val fields = IdentityFields(column, pickIcon)
+        fields.suggest(null, null)
         val status = ui.label("", 12)
-        labels.addView(title)
-        labels.addView(status)
-        preview.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-        ui.append(column, preview, 12)
+        ui.append(column, status, 6)
 
         val saveButton = ui.action("保存到首页").apply { isEnabled = false }
         var ready: WebsitePreview? = null
@@ -156,28 +202,25 @@ internal class BrowserPages(private val host: FrameLayout) {
             saveButton.isEnabled = false
             url.error = null
             val address = com.shixu.minibrowser.web.UrlTools.normalize(url.text.toString())
-            preview.visibility = if (address == null) View.GONE else View.VISIBLE
+            fields.suggest(null, null)
+            status.text = ""
+            saveButton.isEnabled = address != null
             if (address != null) {
-                title.text = android.net.Uri.parse(address).host.orEmpty()
+                fields.suggest(android.net.Uri.parse(address).host, null)
                 status.text = "正在读取网页名称和图标…"
-                image.setImageDrawable(null)
                 val requestGeneration = generation
                 val lookup = Runnable {
                     pending = null
                     stopProbe = detect(address) { result ->
                         if (generation == requestGeneration && surface === panel) {
-                            title.text = result.title ?: android.net.Uri.parse(address).host.orEmpty()
-                            image.setImageBitmap(result.icon)
+                            fields.suggest(result.title ?: android.net.Uri.parse(address).host, result.icon)
+                            ready = result
                             status.text = when {
                                 !result.completed -> "正在读取网页名称和图标…"
                                 result.title != null && result.icon != null -> "已读取名称和图标"
                                 result.icon == null && result.title == null -> "未读取到名称和图标，可使用网址保存"
                                 result.icon == null -> "已读取名称，未找到图标"
                                 else -> "已读取图标，未找到网页名称"
-                            }
-                            if (result.completed) {
-                                ready = result
-                                saveButton.isEnabled = true
                             }
                         }
                     }
@@ -200,13 +243,18 @@ internal class BrowserPages(private val host: FrameLayout) {
         ui.append(column, ui.action("直接打开", true).apply { setOnClickListener { submit(open) } }, 16)
         saveButton.setOnClickListener {
             submit { address ->
-                val result = ready
-                if (result != null && result.url == address) save(result)
+                val result = ready?.takeIf { it.url == address } ?: WebsitePreview(address, null, null, false)
+                save(result, fields.name.text.toString().trim(), fields.customImage)
             }
         }
         ui.append(column, saveButton, 10)
         ui.append(column, ui.label("本地网页", 14, true), 32)
         ui.append(column, ui.action("导入 HTML 或 ZIP").apply { setOnClickListener { importFile() } }, 10)
+        val local = IdentityFields(column, pickIcon)
+        local.suggest(null, null)
+        localFields = local
+        localStatus = ui.label("尚未选择本地文件", 12).also { ui.append(column, it, 6) }
+        localSave = ui.action("保存本地网页到首页").also { it.isEnabled = false; ui.append(column, it, 10) }
         ui.append(column, ui.action("已导入的网页").apply { setOnClickListener { localLibrary() } }, 10)
     }
 

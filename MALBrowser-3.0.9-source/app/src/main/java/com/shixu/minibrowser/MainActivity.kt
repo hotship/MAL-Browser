@@ -112,7 +112,6 @@ open class MainActivity : AppCompatActivity() {
     private val deferredLoads = mutableSetOf<BrowserTab>()
     @Volatile private var gridGeneration = 0
     private val homeReader = Executors.newSingleThreadExecutor()
-    private var chromiumStartupFailed = false
     private val tabUrls = mutableMapOf<BrowserTab, String>()
     private data class PopupOpener(val tab: BrowserTab, val shortcut: Boolean, val immersive: Boolean)
     private val popupOpeners = mutableMapOf<BrowserTab, PopupOpener>()
@@ -309,31 +308,6 @@ open class MainActivity : AppCompatActivity() {
             intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_ID)
                 ?.let(database::getShortcut)?.url ?: intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_URL)
         } else null
-        val useChromium = BrowserPrefs.chromiumEngineEnabled(this) ||
-            BrowserPrefs.isChromiumMigratedUrl(this, shortcutUrl)
-        CrashDiagnostics.event(this, if (useChromium) "启动：创建 Chromium 标签" else "启动：创建 WebView 标签")
-        activeWeb = try {
-            createBrowserTab(forceChromium = useChromium)
-        } catch (failure: Exception) {
-            if (!useChromium) throw failure
-            chromiumStartupFailed = true
-            CrashDiagnostics.event(this, "Chromium 启动失败，使用 Web 备用引擎")
-            Toast.makeText(this, "内置 Chromium 未能启动，本次使用 Web 备用引擎", Toast.LENGTH_LONG).show()
-            createBrowserTab(forceLegacy = true)
-        } catch (failure: LinkageError) {
-            if (!useChromium) throw failure
-            chromiumStartupFailed = true
-            Toast.makeText(this, "设备无法加载 Chromium，本次使用 Web 备用引擎", Toast.LENGTH_LONG).show()
-            createBrowserTab(forceLegacy = true)
-        }
-        database.addCategory("未分类")
-
-        configureSystemInsets()
-        binding.root.viewTreeObserver.addOnDrawListener(edgeDraw)
-        configureBrowserUi()
-        configureBackHandling()
-        requestNotificationPermissionOnce()
-
         val lastCrash = if (intent.action == Intent.ACTION_MAIN && this !is ShortcutActivity) {
             CrashDiagnostics.unhandledCrashTime(this)
         } else null
@@ -343,9 +317,23 @@ open class MainActivity : AppCompatActivity() {
         val restoredUrl = launchState?.getString(STATE_CURRENT_URL)?.takeIf(UrlTools::isHttpOrHttps)
         val wasBrowserVisible = launchState?.getBoolean("browser_visible", false) == true
         val session = launchState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
+        val legacyTabs = launchState?.getStringArrayList("legacy_tabs")?.toSet()
+        fun restoreChromium(url: String) = if (legacyTabs == null) wantsChromium(url)
+            else url !in legacyTabs || BrowserPrefs.isChromiumMigratedUrl(this, url)
+        val firstUrl = session.firstOrNull() ?: restoredUrl ?: shortcutUrl
+        val useChromium = firstUrl != null && restoreChromium(firstUrl)
+        activeWeb = createBrowserTab(forceChromium = useChromium, forceLegacy = !useChromium)
+        database.addCategory("未分类")
+
+        configureSystemInsets()
+        binding.root.viewTreeObserver.addOnDrawListener(edgeDraw)
+        configureBrowserUi()
+        configureBackHandling()
+        requestNotificationPermissionOnce()
+
         if (session.isNotEmpty()) {
             session.forEachIndexed { index, url ->
-                val tab = if (index == 0) activeWeb else createBrowserTab().also {
+                val tab = if (index == 0) activeWeb else createBrowserTab(forceLegacy = !restoreChromium(url)).also {
                     it.visibility = View.GONE
                 }
                 tabUrls[tab] = url
@@ -478,6 +466,7 @@ open class MainActivity : AppCompatActivity() {
         outState.putString("local_export_id", exportId)
         pages.saveState(outState)
         val restorable = tabs.mapNotNull { page -> tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it } }
+        outState.putStringArrayList("legacy_tabs", ArrayList(restorable.filterNot { it.first.isChromium }.map { it.second }))
         outState.putStringArrayList("tab_urls", ArrayList(restorable.map { it.second }))
         outState.putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
         outState.putBoolean("immersive", fullscreen)
@@ -571,6 +560,7 @@ open class MainActivity : AppCompatActivity() {
             tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it }
         }
         getSharedPreferences("mal_archive_session", MODE_PRIVATE).edit()
+            .putStringSet("legacy_tabs", restorable.filterNot { it.first.isChromium }.map { it.second }.toSet())
             .putString("tabs", JSONArray(restorable.map { it.second }).toString())
             .putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
             .putBoolean("browser_visible", browserVisible)
@@ -583,6 +573,7 @@ open class MainActivity : AppCompatActivity() {
         val encoded = prefs.getString("tabs", null) ?: return null
         val urls = runCatching { JSONArray(encoded) }.getOrNull() ?: return null
         val state = Bundle().apply {
+            prefs.getStringSet("legacy_tabs", null)?.let { putStringArrayList("legacy_tabs", ArrayList(it)) }
             putStringArrayList("tab_urls", ArrayList(List(urls.length()) { urls.optString(it) }))
             putInt("selected_tab", prefs.getInt("selected_tab", 0))
             putBoolean("browser_visible", prefs.getBoolean("browser_visible", false))
@@ -739,7 +730,7 @@ open class MainActivity : AppCompatActivity() {
         forceChromium: Boolean = false
     ): BrowserTab {
         require(!(forceLegacy && forceChromium)) { "不能同时强制选择 WebView 和 Chromium。" }
-        val useChromium = forceChromium || (!chromiumStartupFailed && !forceLegacy && BrowserPrefs.chromiumEngineEnabled(this))
+        val useChromium = forceChromium || !forceLegacy
         val tab = if (useChromium) BrowserTab.chromium(this) else BrowserTab(this, WebView(this))
         try {
             tabs.add(tab)
@@ -1542,12 +1533,7 @@ open class MainActivity : AppCompatActivity() {
             if (shortcut != null) {
                 currentShortcutId = shortcutId
                 val pinnedMode = shortcut.displayMode == DISPLAY_FULLSCREEN
-                if (BrowserPrefs.isChromiumMigratedUrl(this, shortcut.url)) {
-                    openMigratedUrlInChromium(shortcut.url, forceNew = true, pinnedMode = pinnedMode)
-                } else {
-                    applyDisplayMode(pinnedMode)
-                    activeWeb.loadUrl(shortcut.url)
-                }
+                openSite(shortcut.url, newTab = true, pinnedMode = pinnedMode)
                 return
             }
             val fallbackUrl = intent.getStringExtra(ShortcutManagerHelper.EXTRA_SHORTCUT_URL)?.takeIf(UrlTools::isHttpOrHttps)
@@ -1567,12 +1553,7 @@ open class MainActivity : AppCompatActivity() {
                     )
                 )
                 currentShortcutId = shortcutId
-                if (BrowserPrefs.isChromiumMigratedUrl(this, fallbackUrl)) {
-                    openMigratedUrlInChromium(fallbackUrl, forceNew = true, pinnedMode = true)
-                } else {
-                    applyDisplayMode(true)
-                    activeWeb.loadUrl(fallbackUrl)
-                }
+                openSite(fallbackUrl, newTab = true, pinnedMode = true)
                 Toast.makeText(this, "已自动修复这个快捷方式的本地记录。", Toast.LENGTH_SHORT).show()
                 return
             }
@@ -1656,14 +1637,30 @@ open class MainActivity : AppCompatActivity() {
         openUrl(normalized)
     }
 
-    private fun openUrl(url: String) {
-        if (BrowserPrefs.isChromiumMigratedUrl(this, url)) {
-            openMigratedUrlInChromium(url, forceNew = false)
+    private fun wantsChromium(url: String): Boolean =
+        !database.isLegacyPage(url) || BrowserPrefs.isChromiumMigratedUrl(this, url)
+
+    private fun openUrl(url: String) = openSite(url, newTab = false)
+
+    private fun openSite(url: String, newTab: Boolean, pinnedMode: Boolean = false) {
+        val chromium = wantsChromium(url)
+        val previous = activeWeb
+        val empty = previous.url.isNullOrBlank() && previous !in tabUrls
+        val canReuse = !mainRendererGone && previous in tabs && previous.isChromium == chromium &&
+            (!newTab || empty)
+        val page = if (canReuse) previous else runCatching {
+            createBrowserTab(forceLegacy = !chromium)
+        }.getOrElse { error ->
+            showTabCreationFailure("打开网页", error)
             return
         }
-        showBrowserUi()
-        binding.urlInput.setText(url)
-        activeWeb.loadUrl(url)
+        pages.clear()
+        tabUrls[page] = url
+        selectTab(page)
+        if (page !== previous && empty && previous in tabs) closeTab(previous)
+        if (chromium) applyPendingCookiesToChromium(page, url)
+        page.loadUrl(url)
+        if (pinnedMode) applyDisplayMode(true)
     }
 
     private fun homeColumns() = BrowserPrefs.homeColumns(this).coerceAtMost((resources.configuration.screenWidthDp / 64).coerceAtLeast(3))
@@ -3088,22 +3085,7 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun newTab(url: String) {
-        if (BrowserPrefs.isChromiumMigratedUrl(this, url)) {
-            openMigratedUrlInChromium(url, forceNew = true)
-            return
-        }
-        pages.clear()
-        val page = if (!mainRendererGone && tabs.size == 1 && activeWeb in tabs &&
-            activeWeb.url == null && activeWeb !in tabUrls
-        ) activeWeb else runCatching { createBrowserTab() }.getOrElse { error ->
-            showTabCreationFailure("新建标签", error)
-            return
-        }
-        tabUrls[page] = url
-        selectTab(page)
-        page.loadUrl(url)
-    }
+    private fun newTab(url: String) = openSite(url, newTab = true)
 
     private fun selectTab(page: BrowserTab) {
         if (activeWeb !== page) {
@@ -3359,30 +3341,13 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun addPanel(fromTabs: Boolean = pages.screen == "tabs") {
-        pages.add(fromTabs, ::showTabs, ::newTab, ::detectWebsitePreview, { preview ->
-            val old = database.getWebsiteByUrl(preview.url)
-            val ui = MalUi(this)
-            val name = ui.field("网页名称").apply {
-                setText(old?.title ?: preview.title ?: SiteIdentityHelper.cleanDisplayName(null, preview.url))
-            }
-            var chosen: Bitmap? = null
-            val fields = ui.column()
-            val image = ImageView(this)
-            fields.addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
-            if (old != null && old.iconPath != null) loadStoredIconInto(image, old, listOfNotNull(old.iconPath))
-            else image.setImageBitmap(preview.icon)
-            fields.addView(name)
-            addIconPicker(fields, image) { image.tag = null; chosen = it }
-            MalDialog(this).setTitle("确认网页名称和图标").setView(fields)
-                .setPositiveButton("选择分类") { _, _ ->
-                    val title = name.text.toString().trim().take(160)
-                    pickCategory { category -> saveWebsitePreview(preview, category, title, chosen) }
-                }.setNegativeButton("取消", null).show()
+        pages.add(fromTabs, ::showTabs, ::newTab, ::detectWebsitePreview, ::addIconPicker, { preview, title, icon ->
+            pickCategory { category -> saveWebsitePreview(preview, category, title, icon) }
         }, ::showLocalImportOptions, ::localMenu)
     }
 
     private fun saveWebsitePreview(preview: WebsitePreview, category: String, name: String, chosen: Bitmap?) {
-        if (!preview.completed || isDestroyed || isFinishing) return
+        if (isDestroyed || isFinishing) return
         val old = database.getWebsiteByUrl(preview.url)
         val fallback = SiteIdentityHelper.cleanDisplayName(null, preview.url)
         val title = name.ifBlank { preview.title ?: fallback }
@@ -3932,68 +3897,33 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
-        val dialog = MalDialog(this).setTitle("导入预览")
-            .setMessage("正在读取网页名称和图标…")
-            .setNegativeButton("取消") { _, _ -> discardImport(site) }
-            .setOnCancelListener { discardImport(site) }
-            .show()
+        val fallback = name.ifBlank { entry.substringAfterLast('/') }
+        var identity = LocalMetadataResult(fallback, null, null, null)
+        var detectedIcon: Bitmap? = null
+        pages.prepareLocal(entry, fallback, { if (site in pendingLocalImports) discardImport(site) }) { title, chosen ->
+            saveImportedWebsite(site, entry, category, identity, chosen ?: detectedIcon, chosen != null,
+                title.take(160).ifBlank { identity.title })
+        }
+        if (site !in pendingLocalImports) return
         importWorker.execute {
-            val identity = runCatching {
-                localMetadata(site.folder, entry, name.ifBlank { entry.substringAfterLast('/') })
-            }.getOrNull()
+            val detected = runCatching { localMetadata(site.folder, entry, fallback) }.getOrNull() ?: return@execute
             runOnUiThread {
                 if (isDestroyed || isFinishing || site !in pendingLocalImports) return@runOnUiThread
-                if (identity == null) {
-                    dialog.dismiss()
-                    discardImport(site)
-                    Toast.makeText(this, "无法读取本地文件。", Toast.LENGTH_SHORT).show()
-                    return@runOnUiThread
-                }
+                identity = detected
+                detectedIcon = detected.bitmap
+                pages.suggestLocal(identity.title, detectedIcon)
                 val complete: (Bitmap?) -> Unit = { rendered ->
-                    if (!isFinishing && !isDestroyed && site in pendingLocalImports) {
-                        dialog.dismiss()
-                        showImportedWebsitePreview(site, entry, category, identity, rendered ?: identity.bitmap)
+                    if (!isFinishing && !isDestroyed && site in pendingLocalImports && rendered != null) {
+                        detectedIcon = rendered
+                        pages.suggestLocal(identity.title, rendered)
                     }
                 }
-                val remoteIcon = identity.info?.iconCandidates?.firstOrNull()?.remoteUrl
-                when {
-                    identity.svgDataUrl != null -> SiteIdentityHelper.rasterizeInlineSvg(this, identity.svgDataUrl, complete)
-                    remoteIcon != null -> SiteIdentityHelper.fetchBestBitmapAsync(listOf(remoteIcon), referer = site.url(entry), onResult = complete)
-                    else -> complete(null)
-                }
+                val svg = detected.svgDataUrl
+                val remote = detected.info?.iconCandidates?.firstOrNull()?.remoteUrl
+                if (svg != null) SiteIdentityHelper.rasterizeInlineSvg(this, svg, complete)
+                else if (remote != null) SiteIdentityHelper.fetchBestBitmapAsync(listOf(remote), referer = site.url(entry), onResult = complete)
             }
         }
-    }
-
-    private fun showImportedWebsitePreview(
-        site: LocalSites.Imported, entry: String, category: String, identity: LocalMetadataResult, bitmap: Bitmap?
-    ) {
-        val ui = MalUi(this)
-        val name = ui.field("网页名称").apply {
-            isSingleLine = true
-            setText(identity.title)
-        }
-        var chosen: Bitmap? = null
-        val card = ui.column().apply {
-            setPadding(dp(18), dp(8), dp(18), dp(8))
-            val image = ImageView(this@MainActivity).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                contentDescription = "网站图标"
-                setImageBitmap(bitmap)
-            }
-            addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
-            addIconPicker(this, image) { chosen = it }
-            ui.append(this, name, 8)
-            ui.append(this, ui.label(entry, 12), 6)
-        }
-        MalDialog(this).setTitle("导入预览").setView(card)
-            .setPositiveButton("保存到首页") { _, _ ->
-                saveImportedWebsite(site, entry, category, identity, chosen ?: bitmap, chosen != null,
-                    name.text.toString().trim().take(160).ifBlank { identity.title })
-            }
-            .setNegativeButton("取消") { _, _ -> discardImport(site) }
-            .setOnCancelListener { discardImport(site) }
-            .show()
     }
 
     private fun saveImportedWebsite(
@@ -4007,6 +3937,10 @@ open class MainActivity : AppCompatActivity() {
     ) {
         if (isDestroyed || isFinishing || site !in pendingLocalImports) return
         val icon = saveWebsiteIcon((if (customIcon) "custom_" else "local_") + site.folder.name, bitmap)
+        if (customIcon && icon == null) {
+            Toast.makeText(this, "无法保存所选图标，请重新选择", Toast.LENGTH_LONG).show()
+            return
+        }
         val url = site.url(entry)
         val saved = runCatching {
             val selected = database.ensureCategory(category)
@@ -4045,7 +3979,6 @@ open class MainActivity : AppCompatActivity() {
         }.onFailure {
             if (icon != null) resolveStoredIcon(icon).delete()
             Toast.makeText(this, "无法保存网页，请重试。", Toast.LENGTH_LONG).show()
-            showImportedWebsitePreview(site, entry, category, identity, bitmap)
         }
     }
 

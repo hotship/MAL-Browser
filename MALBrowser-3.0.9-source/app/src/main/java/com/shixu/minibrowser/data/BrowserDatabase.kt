@@ -5,7 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class BrowserDatabase(context: Context) : SQLiteOpenHelper(
+class BrowserDatabase(private val context: Context) : SQLiteOpenHelper(
     context.applicationContext,
     DB_NAME,
     null,
@@ -25,6 +25,7 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         createWebsiteTables(db)
         createShortcutTombstoneTable(db)
         createSiteMetadataTable(db)
+        createLegacyPages(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -37,7 +38,33 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
             db.execSQL("UPDATE saved_website SET sort_order = id WHERE sort_order = 0")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_website_sort ON saved_website(sort_order)")
         }
+        if (oldVersion < 6) {
+            createLegacyPages(db)
+            db.rawQuery("""
+                SELECT url FROM saved_website UNION SELECT url FROM website_shortcut
+                UNION SELECT last_url FROM browser_state WHERE last_url IS NOT NULL
+                UNION SELECT original_url FROM site_metadata
+            """.trimIndent(), null).use { rows ->
+                while (rows.moveToNext()) rememberLegacyPage(db, rows.getString(0))
+            }
+            context.getSharedPreferences("local_site_entries", Context.MODE_PRIVATE).all.keys.forEach {
+                rememberLegacyPage(db, it)
+            }
+        }
     }
+
+    private fun createLegacyPages(db: SQLiteDatabase) {
+        db.execSQL("CREATE TABLE legacy_page (url TEXT PRIMARY KEY NOT NULL)")
+    }
+
+    private fun pageKey(url: String) = com.shixu.minibrowser.SiteIconSources.key(url)
+
+    private fun rememberLegacyPage(db: SQLiteDatabase, url: String) {
+        db.execSQL("INSERT OR IGNORE INTO legacy_page(url) VALUES (?)", arrayOf(pageKey(url)))
+    }
+
+    fun isLegacyPage(url: String): Boolean =
+        readableDatabase.rawQuery("SELECT 1 FROM legacy_page WHERE url = ?", arrayOf(pageKey(url))).use { it.moveToFirst() }
 
     private fun createShortcutTable(db: SQLiteDatabase) {
         db.execSQL(
@@ -207,6 +234,10 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         if (getWebsiteByUrl(url)?.let { it.id != site.id } == true) return false
         inTransaction {
             val values = ContentValues().apply { put("title", title); put("url", url) }
+            if (url != site.url && isLegacyPage(site.url)) {
+                writableDatabase.delete("legacy_page", "url = ?", arrayOf(pageKey(site.url)))
+                rememberLegacyPage(writableDatabase, url)
+            }
             if (customIcon != null) values.put("icon_path", customIcon)
             else if (url != site.url) values.putNull("icon_path")
             writableDatabase.update("saved_website", values, "id = ?", arrayOf(site.id.toString()))
@@ -517,6 +548,7 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
 
         writableDatabase.beginTransaction()
         try {
+            writableDatabase.delete("legacy_page", "url = ?", arrayOf(pageKey(url)))
             writableDatabase.delete("saved_website", "id = ?", arrayOf(id.toString()))
             shortcutIds.forEach { shortcutId ->
                 writableDatabase.insertWithOnConflict(
@@ -613,7 +645,7 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "browser.db"
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
         private val SITE_METADATA_COLUMNS = arrayOf(
             "site_key", "original_url", "canonical_url", "start_url", "scope", "title", "name",
             "short_name", "icon_url", "icon_local_path", "icon_source", "icon_quality",

@@ -1,7 +1,6 @@
 package com.shixu.minibrowser
 
 import android.content.Context
-import android.net.Uri
 
 object BrowserPrefs {
     private const val NAME = "mal_browser_settings"
@@ -12,7 +11,6 @@ object BrowserPrefs {
     private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
     private const val KEY_SHOW_STATUS_BAR_IN_SHORTCUT = "show_status_bar_in_shortcut"
     private const val KEY_HOME_COLUMNS = "home_columns"
-    private const val KEY_CHROMIUM_ENGINE = "chromium_engine_default_v2"
     private const val KEY_CHROMIUM_MIGRATED_URLS = "chromium_migrated_urls"
 
     const val ACTION_MIGRATE_LEGACY_SITES = "com.shixu.minibrowser.action.MIGRATE_LEGACY_SITES"
@@ -50,17 +48,11 @@ object BrowserPrefs {
     fun desktopMode(context: Context): Boolean = prefs(context).getBoolean(KEY_DESKTOP_MODE, false)
     fun setDesktopMode(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_DESKTOP_MODE, value).apply()
 
-    /** Opt-in only: new tabs use the embedded Chromium profile; existing WebView tabs remain untouched. */
     val zoomLevels = listOf(50, 67, 75, 90, 100, 110, 125, 150, 175, 200)
     fun defaultPageZoom(context: Context) = prefs(context).getInt("page_zoom", 100).takeIf { it in zoomLevels } ?: 100
     fun setDefaultPageZoom(context: Context, value: Int) =
         prefs(context).edit().putInt("page_zoom", value).apply()
 
-    fun chromiumEngineEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_CHROMIUM_ENGINE, true)
-    fun setChromiumEngineEnabled(context: Context, value: Boolean) =
-        prefs(context).edit().putBoolean(KEY_CHROMIUM_ENGINE, value).apply()
-
-    /** URLs explicitly migrated by the user always prefer Chromium, even if the global experimental switch is off. */
     fun chromiumMigratedUrls(context: Context): Set<String> =
         prefs(context).getStringSet(KEY_CHROMIUM_MIGRATED_URLS, emptySet())?.toSet().orEmpty()
 
@@ -79,22 +71,9 @@ object BrowserPrefs {
 
     fun isChromiumMigratedUrl(context: Context, url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        val targetOrigin = canonicalWebOrigin(url) ?: return false
-        return chromiumMigratedUrls(context).any { canonicalWebOrigin(it) == targetOrigin }
+        val key = SiteIconSources.key(url)
+        return chromiumMigratedUrls(context).any { SiteIconSources.key(it) == key }
     }
-
-    private fun canonicalWebOrigin(value: String): String? = runCatching {
-        val uri = Uri.parse(value)
-        val scheme = uri.scheme?.lowercase() ?: return@runCatching null
-        val host = uri.host?.lowercase().orEmpty()
-        if ((scheme != "http" && scheme != "https") || host.isBlank() ||
-            uri.encodedAuthority?.contains('@') == true
-        ) return@runCatching null
-        val port = uri.port
-        val includePort = port >= 0 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
-        val authorityHost = if (host.contains(':') && !host.startsWith("[")) "[" + host + "]" else host
-        scheme + "://" + authorityHost + if (includePort) ":" + port else ""
-    }.getOrNull()
 
     fun notificationPermissionAsked(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, false)
     fun setNotificationPermissionAsked(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_NOTIFICATION_PERMISSION_ASKED, value).apply()

@@ -285,15 +285,17 @@ class SiteMigrationActivity : AppCompatActivity() {
         val candidates = linkedMapOf<String, Candidate>()
         val database = BrowserDatabase(this)
         try {
-            database.getWebsites().filter { isHttpUrl(it.url) }.forEach { site ->
+            fun needsMigration(url: String) = isHttpUrl(url) && database.isLegacyPage(url) &&
+                !BrowserPrefs.isChromiumMigratedUrl(this, url)
+            database.getWebsites().filter { needsMigration(it.url) }.forEach { site ->
                 candidates[site.url] = candidate(site.url, site.title, site.category, site.lastOpenedAt)
             }
-            database.getAllShortcuts().filter { isHttpUrl(it.url) }.forEach { shortcut ->
+            database.getAllShortcuts().filter { needsMigration(it.url) }.forEach { shortcut ->
                 if (shortcut.url !in candidates) {
                     candidates[shortcut.url] = candidate(shortcut.url, shortcut.title, "桌面快捷方式", 0L)
                 }
             }
-            database.getLastUrl()?.takeIf(::isHttpUrl)?.let { url ->
+            database.getLastUrl()?.takeIf(::needsMigration)?.let { url ->
                 if (url !in candidates) {
                     val host = Uri.parse(url).host.orEmpty()
                     candidates[url] = candidate(url, host.ifBlank { url }, "最近访问", System.currentTimeMillis())
@@ -306,7 +308,7 @@ class SiteMigrationActivity : AppCompatActivity() {
         listContainer.removeAllViews()
         checks.clear()
         if (candidates.isEmpty()) {
-            listContainer.addView(label("没有找到可迁移的网站。请先在 MAL 首页保存网站，或打开一个网页后再来。", 13))
+            listContainer.addView(label("没有需要迁移的旧网站。新添加的网站直接使用 C 引擎。", 13))
         } else {
             candidates.values
                 .sortedWith(compareByDescending<Candidate> { it.lastOpenedAt }.thenBy { it.title.lowercase(Locale.ROOT) })

@@ -307,19 +307,11 @@
             android:orientation="vertical"
             android:padding="16dp">
 
-            <androidx.appcompat.widget.SwitchCompat
-                android:id="@+id/chromiumEngineSwitch"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="默认使用内置 Chromium（C 引擎）"
-                android:textColor="@color/ink"
-                android:textSize="15sp" />
-
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="5dp"
-                android:text="网址和本地网页默认使用 C 引擎。需要访问旧 WebView 数据时，可关闭此选项并重新打开网站。已单独迁移的网站继续使用 C 引擎。"
+                android:text="新添加的网址和本地网页自动使用 C 引擎。升级前已有的网站继续使用 Web，手动迁移后才使用 C。"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 
