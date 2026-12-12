@@ -77,9 +77,17 @@ internal class BrowserTab private constructor(
     val settings: WebSettings
         get() = webView.settings
 
+    private val contextAnchor = android.graphics.Rect()
+    fun copyContextAnchor(out: android.graphics.Rect) = out.set(contextAnchor)
+
     private var lastTouchAt = 0L
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            val x = event.x.toInt()
+            val y = event.y.toInt()
+            contextAnchor.set(x, y, x + 1, y + 1)
+        }
         if (event.actionMasked == MotionEvent.ACTION_UP) lastTouchAt = android.os.SystemClock.elapsedRealtime()
         return super.dispatchTouchEvent(event)
     }

@@ -164,6 +164,38 @@ open class MainActivity : AppCompatActivity() {
     }
     private var browserChromeColor = Color.WHITE
     private val homeWebsites = mutableListOf<SavedWebsite>()
+    private data class HomeIcon(val image: ImageView, val site: SavedWebsite, val paths: List<String>)
+    private val visibleHomeIcons = mutableSetOf<HomeIcon>()
+    private var iconRefreshPending = false
+
+    private fun scheduleHomeIcons() {
+        if (iconRefreshPending) return
+        iconRefreshPending = true
+        binding.websiteList.postOnAnimation {
+            iconRefreshPending = false
+            val grid = binding.websiteList
+            val viewport = android.graphics.Rect()
+            val wanted = mutableSetOf<HomeIcon>()
+            if (!browserVisible && grid.getLocalVisibleRect(viewport)) {
+                viewport.inset(0, -dp(100))
+                for (index in 0 until grid.childCount) {
+                    val card = grid.getChildAt(index) as FrameLayout
+                    if (card.bottom <= viewport.top || card.top >= viewport.bottom) continue
+                    val holder = card.getChildAt(0).tag as HomeIcon
+                    wanted.add(holder)
+                    if (holder !in visibleHomeIcons) loadStoredIconInto(holder.image, holder.site, holder.paths)
+                }
+            }
+            for (holder in visibleHomeIcons) {
+                if (holder !in wanted) {
+                    holder.image.tag = null
+                    holder.image.setImageDrawable(null)
+                }
+            }
+            visibleHomeIcons.clear()
+            visibleHomeIcons.addAll(wanted)
+        }
+    }
     private val sessionWriter = Executors.newSingleThreadScheduledExecutor()
     private var pendingCookieWrite: java.util.concurrent.ScheduledFuture<*>? = null
     private val iconDecodeExecutor = Executors.newFixedThreadPool(2)
@@ -676,6 +708,8 @@ open class MainActivity : AppCompatActivity() {
         configureFloatingButton()
         binding.browserMenuButton.setOnClickListener { showBrowserMenu() }
         configureWebsiteDragging()
+        binding.homeScroll.setOnScrollChangeListener { _: View, _: Int, _: Int, _: Int, _: Int -> scheduleHomeIcons() }
+        binding.websiteList.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> scheduleHomeIcons() }
     }
 
     private fun configureBackHandling() {
@@ -1027,15 +1061,8 @@ open class MainActivity : AppCompatActivity() {
                     return false
                 }
                 val items = menu.items.filter { it.isEnabled && !it.label.isNullOrBlank() }
-                if (items.isEmpty()) {
-                    val selected = menu.selectionText?.takeIf { it.isNotBlank() } ?: return false
-                    MalDialog(this@MainActivity).setItems(arrayOf("复制")) { _, _ ->
-                        getSystemService(android.content.ClipboardManager::class.java)
-                            ?.setPrimaryClip(ClipData.newPlainText("网页文字", selected))
-                        menu.cancel()
-                    }.setOnCancelListener { menu.cancel() }.show()
-                    return true
-                }
+                val selected = menu.selectionText.orEmpty()
+                if (items.isEmpty() && selected.isBlank()) return false
                 val labels = items.map {
                     when (it.label.lowercase(Locale.ROOT)) {
                         "cut" -> "剪切"
@@ -1046,12 +1073,38 @@ open class MainActivity : AppCompatActivity() {
                         else -> it.label
                     }
                 }
-                MalDialog(this@MainActivity).setItems(labels.toTypedArray()) { _, which ->
-                    if (!browser.isClosed() && isActiveTab(tab)) items[which].execute() else menu.cancel()
-                }.setNegativeButton("取消") { _, _ -> menu.cancel() }
-                    .setOnCancelListener { menu.cancel() }
-                    .show()
-                return true
+                val offerCopy = selected.isNotBlank() && labels.none { it == "复制" }
+                var handled = false
+                return tab.startActionMode(object : android.view.ActionMode.Callback2() {
+                    override fun onCreateActionMode(mode: android.view.ActionMode, actions: android.view.Menu): Boolean {
+                        val names = if (offerCopy) labels + "复制" else labels
+                        names.forEachIndexed { index, name ->
+                            actions.add(0, index + 1, index, name)
+                                .setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_IF_ROOM)
+                        }
+                        return true
+                    }
+                    override fun onGetContentRect(mode: android.view.ActionMode, view: View, outRect: android.graphics.Rect) =
+                        tab.copyContextAnchor(outRect)
+                    override fun onPrepareActionMode(mode: android.view.ActionMode, actions: android.view.Menu) = false
+                    override fun onActionItemClicked(mode: android.view.ActionMode, item: android.view.MenuItem): Boolean {
+                        if (!browser.isClosed() && isActiveTab(tab)) {
+                            val action = items.getOrNull(item.itemId - 1)
+                            if (action != null) {
+                                handled = true
+                                action.execute()
+                            } else {
+                                getSystemService(android.content.ClipboardManager::class.java)
+                                    ?.setPrimaryClip(ClipData.newPlainText("网页文字", selected))
+                            }
+                        }
+                        mode.finish()
+                        return true
+                    }
+                    override fun onDestroyActionMode(mode: android.view.ActionMode) {
+                        if (!handled && !browser.isClosed()) menu.cancel()
+                    }
+                }, android.view.ActionMode.TYPE_FLOATING) != null
             }
 
             override fun onTitleChanged(browser: CefriumBrowser, title: String) {
@@ -1588,6 +1641,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun releaseHomeGrid() {
+        visibleHomeIcons.clear()
         gridGeneration++
         if (!::binding.isInitialized) return
         binding.websiteList.removeAllViews()
@@ -1809,7 +1863,7 @@ open class MainActivity : AppCompatActivity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             clipToOutline = true
         }
-        loadStoredIconInto(icon, site, iconPaths)
+        content.tag = HomeIcon(icon, site, iconPaths)
         content.addView(icon)
         content.addView(TextView(this).apply {
             text = site.title
