@@ -12,7 +12,7 @@ object BrowserPrefs {
     private const val KEY_NOTIFICATION_PERMISSION_ASKED = "notification_permission_asked"
     private const val KEY_SHOW_STATUS_BAR_IN_SHORTCUT = "show_status_bar_in_shortcut"
     private const val KEY_HOME_COLUMNS = "home_columns"
-    private const val KEY_CHROMIUM_ENGINE = "chromium_engine_enabled"
+    private const val KEY_CHROMIUM_ENGINE = "chromium_engine_default_v2"
     private const val KEY_CHROMIUM_MIGRATED_URLS = "chromium_migrated_urls"
 
     const val ACTION_MIGRATE_LEGACY_SITES = "com.shixu.minibrowser.action.MIGRATE_LEGACY_SITES"
@@ -51,7 +51,12 @@ object BrowserPrefs {
     fun setDesktopMode(context: Context, value: Boolean) = prefs(context).edit().putBoolean(KEY_DESKTOP_MODE, value).apply()
 
     /** Opt-in only: new tabs use the embedded Chromium profile; existing WebView tabs remain untouched. */
-    fun chromiumEngineEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_CHROMIUM_ENGINE, false)
+    val zoomLevels = listOf(50, 67, 75, 90, 100, 110, 125, 150, 175, 200)
+    fun defaultPageZoom(context: Context) = prefs(context).getInt("page_zoom", 100).takeIf { it in zoomLevels } ?: 100
+    fun setDefaultPageZoom(context: Context, value: Int) =
+        prefs(context).edit().putInt("page_zoom", value).apply()
+
+    fun chromiumEngineEnabled(context: Context): Boolean = prefs(context).getBoolean(KEY_CHROMIUM_ENGINE, true)
     fun setChromiumEngineEnabled(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean(KEY_CHROMIUM_ENGINE, value).apply()
 

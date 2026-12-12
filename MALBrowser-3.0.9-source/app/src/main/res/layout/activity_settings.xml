@@ -295,7 +295,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="20dp"
-            android:text="内核实验"
+            android:text="网页引擎"
             android:textColor="@color/muted"
             android:textSize="12sp" />
 
@@ -311,7 +311,7 @@
                 android:id="@+id/chromiumEngineSwitch"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="新标签使用内置 Chromium 内核（实验）"
+                android:text="默认使用内置 Chromium（C 引擎）"
                 android:textColor="@color/ink"
                 android:textSize="15sp" />
 
@@ -319,7 +319,7 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="5dp"
-                android:text="仅影响新打开的标签，已有标签不会切换。旧 WebView 网站数据会保留，不会自动删除；部分功能仍在迁移验证中。"
+                android:text="网址和本地网页默认使用 C 引擎。需要访问旧 WebView 数据时，可关闭此选项并重新打开网站。已单独迁移的网站继续使用 C 引擎。"
                 android:textColor="@color/muted"
                 android:textSize="12sp" />
 

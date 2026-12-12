@@ -61,6 +61,18 @@ class SettingsActivity : AppCompatActivity() {
     private fun bindActions() {
         val anchor = binding.backupCenterButton
         val parent = anchor.parent as android.widget.LinearLayout
+        val zoom = MalUi(this).action("默认网页缩放 · ${BrowserPrefs.defaultPageZoom(this)}%")
+        parent.addView(zoom, parent.indexOfChild(anchor))
+        zoom.setOnClickListener {
+            val levels = BrowserPrefs.zoomLevels
+            MalDialog(this).setTitle("新标签页默认缩放").setSingleChoiceItems(
+                levels.map { "$it%" }.toTypedArray(), levels.indexOf(BrowserPrefs.defaultPageZoom(this))
+            ) { dialog, index ->
+                BrowserPrefs.setDefaultPageZoom(this, levels[index])
+                zoom.text = "默认网页缩放 · ${levels[index]}%"
+                dialog.dismiss()
+            }.show()
+        }
         val cache = MalUi(this).action("清理临时缓存")
         parent.addView(cache, parent.indexOfChild(anchor) + 1, android.widget.LinearLayout.LayoutParams(-1, -2).apply {
             topMargin = MalUi(this@SettingsActivity).dp(8)
@@ -176,7 +188,7 @@ class SettingsActivity : AppCompatActivity() {
             BrowserPrefs.setChromiumEngineEnabled(this, checked)
             if (checked) {
                 MalDialog(this)
-                    .setTitle("已启用实验性 Chromium")
+                    .setTitle("已启用内置 Chromium")
                     .setMessage("新打开的标签将使用 MAL 内置 Chromium。已接入普通 HTTP 下载（使用 Chromium 当前站点 Cookie）、本地导入网页资源服务，以及相机、麦克风、位置和通知权限询问。Chromium 网站数据与旧 WebView 分开，首次使用可能需要重新登录；旧数据不会被替换或删除，遇到问题可关闭此开关回退。当前仍需真机验证。")
                     .setPositiveButton("知道了", null)
                     .show()

@@ -203,11 +203,12 @@ class BrowserDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun editWebsite(site: SavedWebsite, title: String, url: String): Boolean {
+    fun editWebsite(site: SavedWebsite, title: String, url: String, customIcon: String? = null): Boolean {
         if (getWebsiteByUrl(url)?.let { it.id != site.id } == true) return false
         inTransaction {
             val values = ContentValues().apply { put("title", title); put("url", url) }
-            if (url != site.url) values.putNull("icon_path")
+            if (customIcon != null) values.put("icon_path", customIcon)
+            else if (url != site.url) values.putNull("icon_path")
             writableDatabase.update("saved_website", values, "id = ?", arrayOf(site.id.toString()))
             writableDatabase.update("website_shortcut", values, "url = ?", arrayOf(site.url))
         }

@@ -110,7 +110,9 @@ open class MainActivity : AppCompatActivity() {
     private val bridges = mutableMapOf<BrowserTab, NativeWebBridge>()
     private val cefriumBridges = mutableMapOf<BrowserTab, CefriumNativeWebBridge>()
     private val deferredLoads = mutableSetOf<BrowserTab>()
-    private var gridGeneration = 0
+    @Volatile private var gridGeneration = 0
+    private val homeReader = Executors.newSingleThreadExecutor()
+    private var chromiumStartupFailed = false
     private val tabUrls = mutableMapOf<BrowserTab, String>()
     private data class PopupOpener(val tab: BrowserTab, val shortcut: Boolean, val immersive: Boolean)
     private val popupOpeners = mutableMapOf<BrowserTab, PopupOpener>()
@@ -278,7 +280,20 @@ open class MainActivity : AppCompatActivity() {
         val useChromium = BrowserPrefs.chromiumEngineEnabled(this) ||
             BrowserPrefs.isChromiumMigratedUrl(this, shortcutUrl)
         CrashDiagnostics.event(this, if (useChromium) "启动：创建 Chromium 标签" else "启动：创建 WebView 标签")
-        activeWeb = createBrowserTab(forceChromium = useChromium)
+        activeWeb = try {
+            createBrowserTab(forceChromium = useChromium)
+        } catch (failure: Exception) {
+            if (!useChromium) throw failure
+            chromiumStartupFailed = true
+            CrashDiagnostics.event(this, "Chromium 启动失败，使用 Web 备用引擎")
+            Toast.makeText(this, "内置 Chromium 未能启动，本次使用 Web 备用引擎", Toast.LENGTH_LONG).show()
+            createBrowserTab(forceLegacy = true)
+        } catch (failure: LinkageError) {
+            if (!useChromium) throw failure
+            chromiumStartupFailed = true
+            Toast.makeText(this, "设备无法加载 Chromium，本次使用 Web 备用引擎", Toast.LENGTH_LONG).show()
+            createBrowserTab(forceLegacy = true)
+        }
         database.addCategory("未分类")
 
         configureSystemInsets()
@@ -485,6 +500,8 @@ open class MainActivity : AppCompatActivity() {
         pendingCookieWrite?.cancel(false)
         sessionWriter.shutdown()
         importWorker.shutdown()
+        gridGeneration++
+        homeReader.shutdownNow()
         iconDecodeExecutor.shutdownNow()
         iconCache.evictAll()
         // Tear down both engine types through the tab abstraction. Do not dereference
@@ -688,7 +705,7 @@ open class MainActivity : AppCompatActivity() {
         forceChromium: Boolean = false
     ): BrowserTab {
         require(!(forceLegacy && forceChromium)) { "不能同时强制选择 WebView 和 Chromium。" }
-        val useChromium = forceChromium || (!forceLegacy && BrowserPrefs.chromiumEngineEnabled(this))
+        val useChromium = forceChromium || (!chromiumStartupFailed && !forceLegacy && BrowserPrefs.chromiumEngineEnabled(this))
         val tab = if (useChromium) BrowserTab.chromium(this) else BrowserTab(this, WebView(this))
         try {
             tabs.add(tab)
@@ -1010,7 +1027,15 @@ open class MainActivity : AppCompatActivity() {
                     return false
                 }
                 val items = menu.items.filter { it.isEnabled && !it.label.isNullOrBlank() }
-                if (items.isEmpty()) return false
+                if (items.isEmpty()) {
+                    val selected = menu.selectionText?.takeIf { it.isNotBlank() } ?: return false
+                    MalDialog(this@MainActivity).setItems(arrayOf("复制")) { _, _ ->
+                        getSystemService(android.content.ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("网页文字", selected))
+                        menu.cancel()
+                    }.setOnCancelListener { menu.cancel() }.show()
+                    return true
+                }
                 val labels = items.map {
                     when (it.label.lowercase(Locale.ROOT)) {
                         "cut" -> "剪切"
@@ -1617,18 +1642,35 @@ open class MainActivity : AppCompatActivity() {
             binding.categoryContainer.addView(button)
         }
 
-        val websites = database.getWebsites(currentCategory)
-        val desktopIcons = database.getConfirmedShortcuts().asReversed()
-            .filter { !it.iconPath.isNullOrBlank() }
-            .groupBy({ SiteIconSources.key(it.url) }, { checkNotNull(it.iconPath) })
-        val cachedIcons = database.siteMetadataIconPaths().mapKeys { SiteIconSources.key(it.key) }
+        val generation = ++gridGeneration
+        val category = currentCategory
+        homeWebsites.clear()
+        binding.websiteList.removeAllViews()
+        if (browserVisible) return
+        homeReader.execute {
+            if (generation != gridGeneration) return@execute
+            BrowserDatabase(applicationContext).use { reader ->
+                val websites = reader.getWebsites(category)
+                val desktopIcons = reader.getConfirmedShortcuts().asReversed()
+                    .filter { !it.iconPath.isNullOrBlank() }
+                    .groupBy({ SiteIconSources.key(it.url) }, { checkNotNull(it.iconPath) })
+                val cachedIcons = reader.siteMetadataIconPaths().mapKeys { SiteIconSources.key(it.key) }
+                runOnUiThread {
+                    if (generation == gridGeneration && !browserVisible && !isDestroyed)
+                        renderHomeGrid(generation, websites, desktopIcons, cachedIcons)
+                }
+            }
+        }
+    }
+
+    private fun renderHomeGrid(generation: Int, websites: List<SavedWebsite>,
+                               desktopIcons: Map<String, List<String>>, cachedIcons: Map<String, String>) {
         homeWebsites.clear()
         homeWebsites.addAll(websites)
 
         binding.emptyState.visibility = if (websites.isEmpty()) View.VISIBLE else View.GONE
         binding.websiteList.removeAllViews()
         binding.websiteList.columnCount = homeColumns()
-        val generation = ++gridGeneration
         var next = 0
         fun appendBatch() {
             if (generation != gridGeneration || browserVisible || isDestroyed) return
@@ -1788,7 +1830,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun showWebsiteMenu(site: SavedWebsite) {
-        val items = arrayOf("打开", "移动到分类", "添加到桌面", "删除网页", "修改名称或网址")
+        val items = arrayOf("打开", "移动到分类", "添加到桌面", "删除网页", "修改名称、网址或图标")
         MalDialog(this)
             .setTitle(site.title)
             .setItems(items) { _, which ->
@@ -2025,6 +2067,7 @@ open class MainActivity : AppCompatActivity() {
         val items = mutableListOf<Pair<String, () -> Unit>>(
             "主页" to ::showHome,
             "刷新" to { activeWeb.reload() },
+            "网页缩放 · ${activeWeb.pageZoom}%" to ::showPageZoom,
             "添加到桌面" to ::showAddShortcutDialog,
             "保存到首页" to ::saveCurrentPageToLibrary,
             "添加网页" to { addPanel() },
@@ -2476,7 +2519,9 @@ open class MainActivity : AppCompatActivity() {
         val token = Any()
         imageView.tag = token
         val size = dp(64)
+        val generation = gridGeneration
         iconDecodeExecutor.execute {
+            if (generation != gridGeneration) return@execute
             val bitmap = iconPaths.firstNotNullOfOrNull { path ->
                 val file = resolveStoredIcon(path)
                 val key = file.absolutePath + ":" + file.lastModified()
@@ -3077,10 +3122,21 @@ open class MainActivity : AppCompatActivity() {
         applySystemUiMode()
     }
 
+    private fun showPageZoom() {
+        val page = activeWeb
+        val levels = BrowserPrefs.zoomLevels
+        MalDialog(this).setTitle("网页缩放").setSingleChoiceItems(
+            levels.map { "$it%" }.toTypedArray(), levels.indexOf(page.pageZoom)
+        ) { dialog, index ->
+            page.setZoomPercent(levels[index])
+            dialog.dismiss()
+        }.show()
+    }
+
     private fun configureFloatingButton() {
         val ball = binding.floatButton
         ball.setOnClickListener {
-            MalDialog(this).setItems(arrayOf("退出全屏", if (binding.browserHeader.visibility == View.VISIBLE) "收起底栏" else "显示底栏", "刷新", "返回主页")) { _, i ->
+            MalDialog(this).setItems(arrayOf("退出全屏", if (binding.browserHeader.visibility == View.VISIBLE) "收起底栏" else "显示底栏", "刷新", "返回主页", "网页缩放 · ${activeWeb.pageZoom}%")) { _, i ->
                 when (i) {
                     0 -> setFullscreen(false)
                     1 -> {
@@ -3090,6 +3146,7 @@ open class MainActivity : AppCompatActivity() {
                     }
                     2 -> activeWeb.reload()
                     3 -> showHome()
+                    4 -> showPageZoom()
                 }
             }.show()
         }
@@ -3181,13 +3238,61 @@ open class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private var selectedImageCallback: ((Bitmap?) -> Unit)? = null
+    private val siteImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val receive = selectedImageCallback
+        selectedImageCallback = null
+        if (receive != null && uri != null) {
+            iconDecodeExecutor.execute {
+                val bitmap = runCatching {
+                    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                    require(options.outWidth > 0 && options.outHeight > 0)
+                    var sample = 1
+                    while (maxOf(options.outWidth, options.outHeight) / sample > 512) sample *= 2
+                    options.inJustDecodeBounds = false
+                    options.inSampleSize = sample
+                    contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+                }.getOrNull()
+                runOnUiThread {
+                    if (!isDestroyed && !isFinishing) {
+                        receive(bitmap)
+                        if (bitmap == null) Toast.makeText(this, "无法读取图片，请重新选择", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        } else receive?.invoke(null)
+    }
+
+    private fun addIconPicker(fields: LinearLayout, image: ImageView, choose: (Bitmap) -> Unit) {
+        fields.addView(MalUi(this).action("从相册选择图标").apply {
+            setOnClickListener {
+                selectedImageCallback = { bitmap ->
+                    if (bitmap != null && fields.isAttachedToWindow) {
+                        image.setImageBitmap(bitmap)
+                        choose(bitmap)
+                    }
+                }
+                siteImagePicker.launch("image/*")
+            }
+        })
+    }
+
     private fun editSite(site: SavedWebsite) {
         val name = EditText(this).apply { setText(site.title); isSingleLine = true; hint = "网页名称" }
         val url = EditText(this).apply { setText(site.url); isSingleLine = true; hint = "网址" }
         val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(url) }
+        var chosen: Bitmap? = null
+        val image = ImageView(this)
+        fields.addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
+        loadStoredIconInto(image, site, listOfNotNull(site.iconPath))
+        addIconPicker(fields, image) { image.tag = null; chosen = it }
         MalDialog(this).setTitle("编辑网页").setView(fields).setPositiveButton("保存") { _, _ ->
             val target = UrlTools.normalize(url.text.toString())
-            if (name.text.isBlank() || target == null || !database.editWebsite(site, name.text.toString().trim(), target)) {
+            val custom = chosen?.let { saveWebsiteIcon("custom_" + UUID.randomUUID(), it) }
+            if ((chosen != null && custom == null) || name.text.isBlank() || target == null ||
+                !database.editWebsite(site, name.text.toString().trim(), target, custom)) {
+                custom?.let { resolveStoredIcon(it).delete() }
                 Toast.makeText(this, "请检查名称、网址或重复记录", Toast.LENGTH_SHORT).show()
             }
             refreshHome()
@@ -3201,17 +3306,36 @@ open class MainActivity : AppCompatActivity() {
 
     private fun addPanel(fromTabs: Boolean = pages.screen == "tabs") {
         pages.add(fromTabs, ::showTabs, ::newTab, ::detectWebsitePreview, { preview ->
-            pickCategory { category -> saveWebsitePreview(preview, category) }
+            val old = database.getWebsiteByUrl(preview.url)
+            val ui = MalUi(this)
+            val name = ui.field("网页名称").apply {
+                setText(old?.title ?: preview.title ?: SiteIdentityHelper.cleanDisplayName(null, preview.url))
+            }
+            var chosen: Bitmap? = null
+            val fields = ui.column()
+            val image = ImageView(this)
+            fields.addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
+            if (old != null && old.iconPath != null) loadStoredIconInto(image, old, listOfNotNull(old.iconPath))
+            else image.setImageBitmap(preview.icon)
+            fields.addView(name)
+            addIconPicker(fields, image) { image.tag = null; chosen = it }
+            MalDialog(this).setTitle("确认网页名称和图标").setView(fields)
+                .setPositiveButton("选择分类") { _, _ ->
+                    val title = name.text.toString().trim().take(160)
+                    pickCategory { category -> saveWebsitePreview(preview, category, title, chosen) }
+                }.setNegativeButton("取消", null).show()
         }, ::showLocalImportOptions, ::localMenu)
     }
 
-    private fun saveWebsitePreview(preview: WebsitePreview, category: String) {
+    private fun saveWebsitePreview(preview: WebsitePreview, category: String, name: String, chosen: Bitmap?) {
         if (!preview.completed || isDestroyed || isFinishing) return
         val old = database.getWebsiteByUrl(preview.url)
         val fallback = SiteIdentityHelper.cleanDisplayName(null, preview.url)
-        val title = old?.title?.takeUnless { it == fallback || it == Uri.parse(preview.url).host || it == preview.url }
-            ?: preview.title ?: fallback
-        val icon = if (SiteIconSources.isManuallySelected(old?.iconPath)) old?.iconPath else
+        val title = name.ifBlank { preview.title ?: fallback }
+        val icon = if (chosen != null) saveWebsiteIcon("custom_" + UUID.randomUUID(), chosen) ?: run {
+            Toast.makeText(this, "无法保存所选图标", Toast.LENGTH_SHORT).show()
+            return
+        } else if (SiteIconSources.isManuallySelected(old?.iconPath)) old?.iconPath else
             preview.icon?.let { saveWebsiteIcon("site_" + UUID.randomUUID(), it) } ?: old?.iconPath
         val site = old ?: SavedWebsite(title = title, url = preview.url, iconPath = null,
             category = category, createdAt = System.currentTimeMillis())
@@ -3220,8 +3344,8 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         siteMetadataRepository.record(
-            preview.url, canonicalUrl = preview.finalUrl, title = preview.title,
-            iconLocalPath = icon, iconSource = if (preview.icon != null) "add_page" else null,
+            preview.url, canonicalUrl = preview.finalUrl, title = title,
+            iconLocalPath = icon, iconSource = if (chosen != null) "custom" else if (preview.icon != null) "add_page" else null,
             iconQuality = if (preview.icon != null) 85 else null,
             metadataStatus = if (icon != null) "resolved" else "title-only"
         )
@@ -3795,20 +3919,22 @@ open class MainActivity : AppCompatActivity() {
             isSingleLine = true
             setText(identity.title)
         }
+        var chosen: Bitmap? = null
         val card = ui.column().apply {
             setPadding(dp(18), dp(8), dp(18), dp(8))
-            if (bitmap != null) addView(ImageView(this@MainActivity).apply {
+            val image = ImageView(this@MainActivity).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 contentDescription = "网站图标"
                 setImageBitmap(bitmap)
-            }, LinearLayout.LayoutParams(dp(56), dp(56)))
-            else ui.append(this, ui.label("未找到可用图标", 13))
+            }
+            addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addIconPicker(this, image) { chosen = it }
             ui.append(this, name, 8)
             ui.append(this, ui.label(entry, 12), 6)
         }
         MalDialog(this).setTitle("导入预览").setView(card)
             .setPositiveButton("保存到首页") { _, _ ->
-                saveImportedWebsite(site, entry, category, identity, bitmap,
+                saveImportedWebsite(site, entry, category, identity, chosen ?: bitmap, chosen != null,
                     name.text.toString().trim().take(160).ifBlank { identity.title })
             }
             .setNegativeButton("取消") { _, _ -> discardImport(site) }
@@ -3822,10 +3948,11 @@ open class MainActivity : AppCompatActivity() {
         category: String,
         identity: LocalMetadataResult,
         bitmap: Bitmap?,
+        customIcon: Boolean,
         title: String
     ) {
         if (isDestroyed || isFinishing || site !in pendingLocalImports) return
-        val icon = saveWebsiteIcon("local_" + site.folder.name, bitmap)
+        val icon = saveWebsiteIcon((if (customIcon) "custom_" else "local_") + site.folder.name, bitmap)
         val url = site.url(entry)
         val saved = runCatching {
             val selected = database.ensureCategory(category)
@@ -3851,7 +3978,7 @@ open class MainActivity : AppCompatActivity() {
                     shortName = info?.shortName,
                     iconUrl = iconReference,
                     iconLocalPath = icon,
-                    iconSource = info?.iconSource ?: "local_html",
+                    iconSource = if (customIcon) "custom" else info?.iconSource ?: "local_html",
                     iconQuality = if (icon != null) info?.iconQuality else null,
                     isLocalSite = true,
                     localRoot = site.folder.relativeTo(filesDir).invariantSeparatorsPath,

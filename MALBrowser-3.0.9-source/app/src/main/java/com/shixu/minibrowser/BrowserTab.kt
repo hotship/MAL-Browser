@@ -128,8 +128,35 @@ internal class BrowserTab private constructor(
         postDelayed(loadTimeout, 30_000)
     }
 
+    var pageZoom = BrowserPrefs.defaultPageZoom(context)
+        private set
+
+    fun setZoomPercent(percent: Int) {
+        pageZoom = percent
+        applyReadingStyle()
+    }
+
+    private fun applyReadingStyle() {
+        val scale = if (pageZoom == 100) "" else "html { zoom: ${pageZoom}% !important; }"
+        evaluateJavascript("""
+            (() => {
+                const root = document.head || document.documentElement;
+                if (!root) return;
+                let style = document.querySelector('style[data-mal-reading]');
+                if (!style) {
+                    style = document.createElement('style');
+                    style.dataset.malReading = '';
+                    root.appendChild(style);
+                }
+                style.textContent = '$scale' +
+                    ':is(body,main,article,section,div,p,span,li,td,pre,code,blockquote,h1,h2,h3,h4,h5,h6):not([role="button"]):not([draggable="true"]) { -webkit-user-select:text !important; user-select:text !important; }';
+            })()
+        """.trimIndent(), null)
+    }
+
     fun pageAvailable() {
         if (failedUrl != null || rendererUnresponsive) return
+        applyReadingStyle()
         loadingUrl = null
         removeCallbacks(loadTimeout)
         clearPageStatus()
