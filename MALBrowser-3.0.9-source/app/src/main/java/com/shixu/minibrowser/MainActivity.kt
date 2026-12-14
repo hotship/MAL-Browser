@@ -371,6 +371,19 @@ open class MainActivity : AppCompatActivity() {
             pages.restoreInput(savedInstanceState?.getString("mal_input"))
         }
 
+        if (!shortcutLaunch && lastCrash == null && intent.action == Intent.ACTION_MAIN) {
+            val notices = getSharedPreferences("release_notices", MODE_PRIVATE)
+            if (!notices.getBoolean("seen_3_0_13", false)) {
+                MalDialog(this).setTitle("已更新至 MAL 3.0.13")
+                    .setMessage("原有网站继续使用 Web，新添加的网址和本地网页默认使用 C 引擎。可以直接继续使用。\n\n准备迁移旧网站时，请先用网页自己的导出功能保存聊天和存档，再导出 MAL 完整备份。两套引擎分别保存数据，切换后可能需要重新登录，部分存档无法自动迁入。\n\n完整备份需设置至少 10 个字符的密码。进入备份界面会先关闭当前网页。详细步骤可在设置的更新日志中回看。")
+                    .setNegativeButton("继续使用", null)
+                    .setPositiveButton("先做完整备份") { _, _ ->
+                        startActivity(Intent(this, FullArchiveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                        (application as MinimalBrowserApp).closeForArchive()
+                    }.show()
+                notices.edit().putBoolean("seen_3_0_13", true).apply()
+            }
+        }
         if (lastCrash != null) CrashDiagnostics.acknowledgeLaunchCrash(this, lastCrash)
         CrashDiagnostics.event(this, "启动：界面就绪")
         if (!shortcutLaunch) {
