@@ -198,6 +198,29 @@ internal class CefriumNativeWebBridge(
             }
           } catch(e) {}
 
+          function readBlobPart(part) {
+            if (typeof part.arrayBuffer === 'function') return part.arrayBuffer();
+            return new Promise(function(resolve, reject) {
+              var reader = new FileReader();
+              reader.onload = function() { resolve(reader.result); };
+              reader.onerror = function() { reject(reader.error); };
+              reader.readAsArrayBuffer(part);
+            });
+          }
+
+          // Detached download anchors never bubble their click to document.
+          var originalClick = HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click = function() {
+            if (!this.isConnected && this.hasAttribute('download') && /^(blob|data):/i.test(this.href)) {
+              this.addEventListener('click', function(event) {
+                if (event.defaultPrevented) return;
+                event.preventDefault();
+                window.__MALSaveBlobUrl(this.href, this.download);
+              }, {once:true});
+            }
+            return originalClick.call(this);
+          };
+
           function b64(bytes) {
             var binary = '';
             var step = 0x8000;
@@ -215,7 +238,7 @@ internal class CefriumNativeWebBridge(
               window.URL.createObjectURL = function(object) {
                 var objectUrl = originalCreate(object);
                 try {
-                  if (object && typeof object.arrayBuffer === 'function' && typeof object.size === 'number') {
+                  if (object && typeof object.slice === 'function' && typeof object.size === 'number') {
                     malBlobUrlRegistry.set(objectUrl, object);
                     setTimeout(function(){ malBlobUrlRegistry.delete(objectUrl); }, 60 * 1000);
                   }
@@ -269,7 +292,7 @@ internal class CefriumNativeWebBridge(
               } else {
                 if (!blob) blob = await response.blob();
                 for (var offset=0; offset<blob.size; offset+=chunk)
-                  await write(new Uint8Array(await blob.slice(offset,offset+chunk).arrayBuffer()));
+                  await write(new Uint8Array(await readBlobPart(blob.slice(offset,offset+chunk))));
               }
               if (!await window.MALNative.finishDownload(id)) throw new Error('finish failed');
               malBlobUrlRegistry.delete(String(url));

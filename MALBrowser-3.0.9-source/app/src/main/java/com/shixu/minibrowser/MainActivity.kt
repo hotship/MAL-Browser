@@ -373,15 +373,15 @@ open class MainActivity : AppCompatActivity() {
 
         if (!shortcutLaunch && lastCrash == null && intent.action == Intent.ACTION_MAIN) {
             val notices = getSharedPreferences("release_notices", MODE_PRIVATE)
-            if (!notices.getBoolean("seen_3_0_13", false)) {
-                MalDialog(this).setTitle("已更新至 MAL 3.0.13")
-                    .setMessage("原有网站继续使用 Web，新添加的网址和本地网页默认使用 C 引擎。可以直接继续使用。\n\n准备迁移旧网站时，请先用网页自己的导出功能保存聊天和存档，再导出 MAL 完整备份。两套引擎分别保存数据，切换后可能需要重新登录，部分存档无法自动迁入。\n\n完整备份需设置至少 10 个字符的密码。进入备份界面会先关闭当前网页。详细步骤可在设置的更新日志中回看。")
+            if (!notices.getBoolean("seen_3_0_20", false)) {
+                MalDialog(this).setTitle("已更新至 MAL 3.0.20")
+                    .setMessage("继续从原入口使用小手机。此次更新加强了登录 Cookie 保存，改进了网页内导出和 Discord 跳转。已退出登录时，请先备份并保留原网页。详细说明见设置里的更新日志。")
                     .setNegativeButton("继续使用", null)
                     .setPositiveButton("先做完整备份") { _, _ ->
                         startActivity(Intent(this, FullArchiveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         (application as MinimalBrowserApp).closeForArchive()
                     }.show()
-                notices.edit().putBoolean("seen_3_0_13", true).apply()
+                notices.edit().putBoolean("seen_3_0_20", true).apply()
             }
         }
         if (lastCrash != null) CrashDiagnostics.acknowledgeLaunchCrash(this, lastCrash)
@@ -495,6 +495,9 @@ open class MainActivity : AppCompatActivity() {
         }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
         syncChromiumPageVisibility(activityVisible = false)
+        tabs.firstOrNull { it.chromiumBrowser?.isClosed() == false }?.chromiumBrowser?.let { browser ->
+            runCatching { browser.flushCookies() }
+        }
         if (tabs.any { !it.isChromium }) {
             sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
         }
@@ -812,7 +815,7 @@ open class MainActivity : AppCompatActivity() {
             JSONObject.quote(origin) +
             ")return 'origin-mismatch';var data=" +
             storage.toString() +
-            ";Object.keys(data).forEach(function(k){localStorage.setItem(k,String(data[k]));});return 'ok';}catch(e){return 'error:'+String(e);}})()"
+            ";Object.keys(data).forEach(function(k){if(localStorage.getItem(k)===null)localStorage.setItem(k,String(data[k]));});return 'ok';}catch(e){return 'error:'+String(e);}})()"
 
         tab.evaluateJavascript(script) { raw ->
             pendingLocalStorageOrigins.remove(origin)
@@ -1019,6 +1022,7 @@ open class MainActivity : AppCompatActivity() {
                 if (tab.hasPageError) return
                 if (!loading) {
                     tab.pageAvailable()
+                    runCatching { browser.flushCookies() }
                     val loadedUrl = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(loadedUrl)) {
                         restorePendingLocalStorage(tab, loadedUrl)
@@ -2941,8 +2945,8 @@ open class MainActivity : AppCompatActivity() {
             val auth = authorizationFor(tab)
             if (auth?.target?.matches(url) == true) return false
             if (WebAuthorization.isDiscordAuthorization(url)) {
-                if ((!userGesture && !tab.wasRecentlyTouched(5_000L)) ||
-                    auth == null || !isDefaultBrowser() || !hasVerifiedDiscordLink(url)
+                if ((!userGesture && !tab.wasRecentlyTouched(5_000L) &&
+                        popupOpeners[tab]?.tab?.wasRecentlyTouched(5_000L) != true) || auth == null
                 ) return false
                 return queueWebAppLink(url, DISCORD_PACKAGE, tab, auth)
             }
@@ -2964,25 +2968,8 @@ open class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun isDefaultBrowser(): Boolean = runCatching {
-        getSystemService(android.app.role.RoleManager::class.java)
-            ?.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER) == true
-    }.getOrDefault(false)
-
-    private fun hasVerifiedDiscordLink(url: String): Boolean {
-        if (Build.VERSION.SDK_INT < 31) return false
-        val host = Uri.parse(url).host ?: return false
-        return runCatching {
-            getSystemService(android.content.pm.verify.domain.DomainVerificationManager::class.java)
-                ?.getDomainVerificationUserState(DISCORD_PACKAGE)?.let { state ->
-                    state.isLinkHandlingAllowed &&
-                        state.hostToStateMap[host] == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_VERIFIED
-                } == true
-        }.getOrDefault(false)
-    }
-
     private fun queueWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
-        if (Build.VERSION.SDK_INT < 30 || !binding.root.isAttachedToWindow) return false
+        if ((Build.VERSION.SDK_INT < 30 && preferredPackage == null) || !binding.root.isAttachedToWindow) return false
         if (pendingWebAppLinks[tab] == url) return true
         pendingWebAppLinks[tab] = url
         binding.root.post {
@@ -3004,12 +2991,14 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun tryOpenWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
-        if (Build.VERSION.SDK_INT < 30) return false
+        if (Build.VERSION.SDK_INT < 30 && preferredPackage == null) return false
         val uri = Uri.parse(url)
         if (uri.host.isNullOrBlank() || uri.userInfo != null) return false
         val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE).apply {
             setPackage(preferredPackage)
-            addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
+            if (preferredPackage == null && Build.VERSION.SDK_INT >= 30) {
+                addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
+            }
         }
         if (!runCatching { startActivity(intent) }.isSuccess) return false
         CrashDiagnostics.event(this, "外部应用已启动")
@@ -3051,9 +3040,7 @@ open class MainActivity : AppCompatActivity() {
         }
 
         val discord = link.address.scheme.equals("discord", true) || link.packageName == DISCORD_PACKAGE
-        if (discord && auth != null && !fallback.isNullOrBlank() && !isDefaultBrowser()) {
-            continueInBrowser()
-        } else if (userGesture || tab.wasRecentlyTouched(3_000L)) {
+        if (userGesture || tab.wasRecentlyTouched(3_000L)) {
             launch()
         } else if (!externalAppPrompt) {
             externalAppPrompt = true
