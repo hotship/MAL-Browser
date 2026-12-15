@@ -482,6 +482,9 @@ open class MainActivity : AppCompatActivity() {
         }
         if (!mainRendererGone) runCatching { activeWeb.onPause() }
         syncChromiumPageVisibility(activityVisible = false)
+        tabs.firstOrNull { it.chromiumBrowser?.isClosed() == false }?.chromiumBrowser?.let { browser ->
+            runCatching { browser.flushCookies() }
+        }
         if (tabs.any { !it.isChromium }) {
             sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
         }
@@ -799,7 +802,7 @@ open class MainActivity : AppCompatActivity() {
             JSONObject.quote(origin) +
             ")return 'origin-mismatch';var data=" +
             storage.toString() +
-            ";Object.keys(data).forEach(function(k){localStorage.setItem(k,String(data[k]));});return 'ok';}catch(e){return 'error:'+String(e);}})()"
+            ";Object.keys(data).forEach(function(k){if(localStorage.getItem(k)===null)localStorage.setItem(k,String(data[k]));});return 'ok';}catch(e){return 'error:'+String(e);}})()"
 
         tab.evaluateJavascript(script) { raw ->
             pendingLocalStorageOrigins.remove(origin)
@@ -1006,6 +1009,7 @@ open class MainActivity : AppCompatActivity() {
                 if (tab.hasPageError) return
                 if (!loading) {
                     tab.pageAvailable()
+                    runCatching { browser.flushCookies() }
                     val loadedUrl = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(loadedUrl)) {
                         restorePendingLocalStorage(tab, loadedUrl)
@@ -2928,8 +2932,8 @@ open class MainActivity : AppCompatActivity() {
             val auth = authorizationFor(tab)
             if (auth?.target?.matches(url) == true) return false
             if (WebAuthorization.isDiscordAuthorization(url)) {
-                if ((!userGesture && !tab.wasRecentlyTouched(5_000L)) ||
-                    auth == null || !isDefaultBrowser() || !hasVerifiedDiscordLink(url)
+                if ((!userGesture && !tab.wasRecentlyTouched(5_000L) &&
+                        popupOpeners[tab]?.tab?.wasRecentlyTouched(5_000L) != true) || auth == null
                 ) return false
                 return queueWebAppLink(url, DISCORD_PACKAGE, tab, auth)
             }
@@ -2951,25 +2955,8 @@ open class MainActivity : AppCompatActivity() {
         return true
     }
 
-    private fun isDefaultBrowser(): Boolean = runCatching {
-        getSystemService(android.app.role.RoleManager::class.java)
-            ?.isRoleHeld(android.app.role.RoleManager.ROLE_BROWSER) == true
-    }.getOrDefault(false)
-
-    private fun hasVerifiedDiscordLink(url: String): Boolean {
-        if (Build.VERSION.SDK_INT < 31) return false
-        val host = Uri.parse(url).host ?: return false
-        return runCatching {
-            getSystemService(android.content.pm.verify.domain.DomainVerificationManager::class.java)
-                ?.getDomainVerificationUserState(DISCORD_PACKAGE)?.let { state ->
-                    state.isLinkHandlingAllowed &&
-                        state.hostToStateMap[host] == android.content.pm.verify.domain.DomainVerificationUserState.DOMAIN_STATE_VERIFIED
-                } == true
-        }.getOrDefault(false)
-    }
-
     private fun queueWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
-        if (Build.VERSION.SDK_INT < 30 || !binding.root.isAttachedToWindow) return false
+        if ((Build.VERSION.SDK_INT < 30 && preferredPackage == null) || !binding.root.isAttachedToWindow) return false
         if (pendingWebAppLinks[tab] == url) return true
         pendingWebAppLinks[tab] = url
         binding.root.post {
@@ -2991,12 +2978,14 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun tryOpenWebAppLink(url: String, preferredPackage: String?, tab: BrowserTab, auth: Authorization?): Boolean {
-        if (Build.VERSION.SDK_INT < 30) return false
+        if (Build.VERSION.SDK_INT < 30 && preferredPackage == null) return false
         val uri = Uri.parse(url)
         if (uri.host.isNullOrBlank() || uri.userInfo != null) return false
         val intent = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE).apply {
             setPackage(preferredPackage)
-            addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
+            if (preferredPackage == null && Build.VERSION.SDK_INT >= 30) {
+                addFlags(Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER or Intent.FLAG_ACTIVITY_REQUIRE_DEFAULT)
+            }
         }
         if (!runCatching { startActivity(intent) }.isSuccess) return false
         CrashDiagnostics.event(this, "外部应用已启动")
@@ -3038,9 +3027,7 @@ open class MainActivity : AppCompatActivity() {
         }
 
         val discord = link.address.scheme.equals("discord", true) || link.packageName == DISCORD_PACKAGE
-        if (discord && auth != null && !fallback.isNullOrBlank() && !isDefaultBrowser()) {
-            continueInBrowser()
-        } else if (userGesture || tab.wasRecentlyTouched(3_000L)) {
+        if (userGesture || tab.wasRecentlyTouched(3_000L)) {
             launch()
         } else if (!externalAppPrompt) {
             externalAppPrompt = true

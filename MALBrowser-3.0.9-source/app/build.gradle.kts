@@ -23,8 +23,8 @@ android {
         applicationId = "com.shixu.minibrowser"
         minSdk = 29
         targetSdk = 36
-        versionCode = 31
-        versionName = "3.0.13"
+        versionCode = 32
+        versionName = "3.0.20"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
