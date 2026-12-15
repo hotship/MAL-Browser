@@ -107,6 +107,7 @@ open class MainActivity : AppCompatActivity() {
     private fun isActiveTab(tab: BrowserTab): Boolean =
         ::activeWeb.isInitialized && activeWeb === tab
     private val tabs = mutableListOf<BrowserTab>()
+    private val storageCheckTabs = mutableSetOf<BrowserTab>()
     private val bridges = mutableMapOf<BrowserTab, NativeWebBridge>()
     private val cefriumBridges = mutableMapOf<BrowserTab, CefriumNativeWebBridge>()
     private val deferredLoads = mutableSetOf<BrowserTab>()
@@ -318,10 +319,17 @@ open class MainActivity : AppCompatActivity() {
         val wasBrowserVisible = launchState?.getBoolean("browser_visible", false) == true
         val session = launchState?.getStringArrayList("tab_urls").orEmpty().filter(UrlTools::isHttpOrHttps)
         val legacyTabs = launchState?.getStringArrayList("legacy_tabs")?.toSet()
-        fun restoreChromium(url: String) = if (legacyTabs == null) wantsChromium(url)
-            else url !in legacyTabs || BrowserPrefs.isChromiumMigratedUrl(this, url)
+        val savedEngines = launchState?.getBooleanArray("tab_engines")
+        fun restoreChromium(url: String, index: Int): Boolean {
+            savedEngines?.getOrNull(index)?.let { return it }
+            if (url in session && legacyTabs != null) return url !in legacyTabs
+            if (url == restoredUrl && launchState?.containsKey("current_engine") == true) {
+                return launchState.getBoolean("current_engine")
+            }
+            return wantsChromium(url)
+        }
         val firstUrl = session.firstOrNull() ?: restoredUrl ?: shortcutUrl
-        val useChromium = firstUrl != null && restoreChromium(firstUrl)
+        val useChromium = firstUrl != null && restoreChromium(firstUrl, 0)
         activeWeb = createBrowserTab(forceChromium = useChromium, forceLegacy = !useChromium)
         database.addCategory("未分类")
 
@@ -333,7 +341,7 @@ open class MainActivity : AppCompatActivity() {
 
         if (session.isNotEmpty()) {
             session.forEachIndexed { index, url ->
-                val tab = if (index == 0) activeWeb else createBrowserTab(forceLegacy = !restoreChromium(url)).also {
+                val tab = if (index == 0) activeWeb else createBrowserTab(forceLegacy = !restoreChromium(url, index)).also {
                     it.visibility = View.GONE
                 }
                 tabUrls[tab] = url
@@ -351,7 +359,7 @@ open class MainActivity : AppCompatActivity() {
                 applyDisplayMode(true)
                 activeWeb.loadUrl(restoredUrl)
             } else {
-                openUrl(restoredUrl)
+                openSite(restoredUrl, newTab = false, chromium = useChromium)
             }
         } else if (launchState != null && !wasBrowserVisible) {
             shortcutMode = false
@@ -460,12 +468,14 @@ open class MainActivity : AppCompatActivity() {
             super.onSaveInstanceState(outState)
             return
         }
-        if (!mainRendererGone) {
+        if (!mainRendererGone && activeWeb !in storageCheckTabs) {
             activeWeb.url?.takeIf { shouldStorePageUrl(activeWeb, it) }?.let { outState.putString(STATE_CURRENT_URL, it) }
         }
+        outState.putBoolean("current_engine", activeWeb.isChromium)
         outState.putString("local_export_id", exportId)
         pages.saveState(outState)
-        val restorable = tabs.mapNotNull { page -> tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it } }
+        val restorable = tabs.filterNot { it in storageCheckTabs }.mapNotNull { page -> tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it } }
+        outState.putBooleanArray("tab_engines", restorable.map { it.first.isChromium }.toBooleanArray())
         outState.putStringArrayList("legacy_tabs", ArrayList(restorable.filterNot { it.first.isChromium }.map { it.second }))
         outState.putStringArrayList("tab_urls", ArrayList(restorable.map { it.second }))
         outState.putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
@@ -489,7 +499,7 @@ open class MainActivity : AppCompatActivity() {
             sessionWriter.execute { runCatching { CookieManager.getInstance().flush() } }
         }
         if (!(application as MinimalBrowserApp).closingForArchive &&
-            !activeWeb.isChromium && BrowserPrefs.keepAlive(this) &&
+            activeWeb !in storageCheckTabs && !activeWeb.isChromium && BrowserPrefs.keepAlive(this) &&
             activeWeb !in popupOpeners && activeWeb !in externalReturns && authorizationFor(activeWeb) == null &&
             externalAppOpenedAt?.let { android.os.SystemClock.elapsedRealtime() - it < 5_000L } != true
         ) {
@@ -559,10 +569,11 @@ open class MainActivity : AppCompatActivity() {
 
     internal fun saveArchiveSession() {
         if (startupFailed || !::activeWeb.isInitialized) return
-        val restorable = tabs.mapNotNull { page ->
+        val restorable = tabs.filterNot { it in storageCheckTabs }.mapNotNull { page ->
             tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it }
         }
         getSharedPreferences("mal_archive_session", MODE_PRIVATE).edit()
+            .putString("tab_engines", restorable.joinToString("") { if (it.first.isChromium) "C" else "W" })
             .putStringSet("legacy_tabs", restorable.filterNot { it.first.isChromium }.map { it.second }.toSet())
             .putString("tabs", JSONArray(restorable.map { it.second }).toString())
             .putInt("selected_tab", restorable.indexOfFirst { it.first === activeWeb }.coerceAtLeast(0))
@@ -576,6 +587,9 @@ open class MainActivity : AppCompatActivity() {
         val encoded = prefs.getString("tabs", null) ?: return null
         val urls = runCatching { JSONArray(encoded) }.getOrNull() ?: return null
         val state = Bundle().apply {
+            prefs.getString("tab_engines", null)?.takeIf { it.length == urls.length() }?.let { engines ->
+                putBooleanArray("tab_engines", BooleanArray(engines.length) { engines[it] == 'C' })
+            }
             prefs.getStringSet("legacy_tabs", null)?.let { putStringArrayList("legacy_tabs", ArrayList(it)) }
             putStringArrayList("tab_urls", ArrayList(List(urls.length()) { urls.optString(it) }))
             putInt("selected_tab", prefs.getInt("selected_tab", 0))
@@ -753,6 +767,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun applyPendingCookiesToChromium(tab: BrowserTab, url: String) {
         val browser = tab.chromiumBrowser ?: return
+        if (tab in storageCheckTabs) return
         val state = SiteMigrationArchive.pendingState(this, url) ?: return
         if (state.optBoolean("cookiesApplied")) return
 
@@ -786,6 +801,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun restorePendingLocalStorage(tab: BrowserTab, url: String) {
+        if (tab in storageCheckTabs) return
         val state = SiteMigrationArchive.pendingState(this, url) ?: return
         val origin = state.optString("origin")
         if (origin.isBlank() || SiteMigrationArchive.originOf(url) != origin) return
@@ -1024,7 +1040,7 @@ open class MainActivity : AppCompatActivity() {
                     val url = browser.url.orEmpty()
                     if (UrlTools.isHttpOrHttps(url)) {
                         if (shouldStorePageUrl(tab, url)) {
-                            database.saveLastUrl(url)
+                            if (tab !in storageCheckTabs) database.saveLastUrl(url, tab.isChromium)
                             database.markWebsiteOpened(url)
                         }
                         binding.urlInput.setText(url)
@@ -1384,10 +1400,10 @@ open class MainActivity : AppCompatActivity() {
                             5, java.util.concurrent.TimeUnit.SECONDS)
                     }
                     if (shouldStorePageUrl(tab, url)) {
-                        database.saveLastUrl(url)
+                        if (tab !in storageCheckTabs) database.saveLastUrl(url, tab.isChromium)
                         database.markWebsiteOpened(url)
                         resolveVisiblePageIdentity(view, url)
-                        notifyKeepAliveUrl(url)
+                        if (tab !in storageCheckTabs) notifyKeepAliveUrl(url)
                     }
                     binding.urlInput.setText(url)
                     updatePageChromeColor(tab)
@@ -1569,8 +1585,9 @@ open class MainActivity : AppCompatActivity() {
         if (BrowserPrefs.startOnHome(this)) {
             showHome()
         } else if (initialLaunch || activeWeb.url.isNullOrBlank()) {
-            val lastUrl = database.getLastUrl()
-            if (!lastUrl.isNullOrBlank()) openUrl(lastUrl) else showHome()
+            val last = database.lastSessionPage()
+            if (last == null) showHome() else openSite(last.first, newTab = false,
+                chromium = last.second ?: wantsChromium(last.first))
         } else showBrowserUi()
     }
 
@@ -1646,8 +1663,7 @@ open class MainActivity : AppCompatActivity() {
 
     private fun openUrl(url: String) = openSite(url, newTab = false)
 
-    private fun openSite(url: String, newTab: Boolean, pinnedMode: Boolean = false) {
-        val chromium = wantsChromium(url)
+    private fun openSite(url: String, newTab: Boolean, pinnedMode: Boolean = false, chromium: Boolean = wantsChromium(url)) {
         val previous = activeWeb
         val empty = previous.url.isNullOrBlank() && previous !in tabUrls
         val canReuse = !mainRendererGone && previous in tabs && previous.isChromium == chromium &&
@@ -1885,18 +1901,38 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun showWebsiteMenu(site: SavedWebsite) {
-        val items = arrayOf("打开", "移动到分类", "添加到桌面", "删除网页", "修改名称、网址或图标")
+        val items = arrayOf("打开", "移动到分类", "添加到桌面", "删除网页", "修改名称、网址或图标", "查找原存档")
         MalDialog(this)
             .setTitle(site.title)
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> newTab(site.url)
                     4 -> editSite(site)
+                    5 -> checkSiteStorage(site.url)
                     1 -> chooseCategory(site)
                     2 -> createAndPinShortcut(site.title, site.url, site.iconPath)
                     3 -> confirmSiteRemoval(listOf(site))
                 }
             }.show()
+    }
+
+    private fun checkSiteStorage(url: String) {
+        val current = if (wantsChromium(url)) "C" else "Web"
+        MalDialog(this).setTitle("查找原存档")
+            .setMessage("这个入口默认用 " + current + " 引擎。可以用原网址临时打开任一引擎，查看聊天和设置。找到后请先在网页内导出。")
+            .setNegativeButton("用 Web 查看") { _, _ -> openStorageCheck(url, false) }
+            .setPositiveButton("用 C 查看") { _, _ -> openStorageCheck(url, true) }
+            .show()
+    }
+
+    private fun openStorageCheck(url: String, chromium: Boolean) {
+        val page = runCatching { createBrowserTab(forceLegacy = !chromium, forceChromium = chromium) }
+            .getOrElse { showTabCreationFailure("查看原存档", it); return }
+        storageCheckTabs.add(page)
+        pages.clear()
+        tabUrls[page] = url
+        selectTab(page)
+        page.loadUrl(url)
     }
 
     private fun siteKey(url: String): String = SiteStorage.key(Uri.parse(url).host.orEmpty())
@@ -3114,6 +3150,7 @@ open class MainActivity : AppCompatActivity() {
         if (fileChooserPage === page) cancelWebFileChooser()
         denyPendingCefriumPermission(page)
         tabs.remove(page)
+        storageCheckTabs.remove(page)
         if (activeWeb === page) {
             if (opener != null && opener.tab in tabs) returnToPopupOpener(opener)
             else selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])

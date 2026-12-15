@@ -16,7 +16,8 @@ class BrowserDatabase(private val context: Context) : SQLiteOpenHelper(
             """
             CREATE TABLE browser_state (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
-                last_url TEXT
+                last_url TEXT,
+                last_chromium INTEGER
             )
             """.trimIndent()
         )
@@ -38,6 +39,7 @@ class BrowserDatabase(private val context: Context) : SQLiteOpenHelper(
             db.execSQL("UPDATE saved_website SET sort_order = id WHERE sort_order = 0")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_website_sort ON saved_website(sort_order)")
         }
+        if (oldVersion < 7) db.execSQL("ALTER TABLE browser_state ADD COLUMN last_chromium INTEGER")
         if (oldVersion < 6) {
             createLegacyPages(db)
             db.rawQuery("""
@@ -246,10 +248,19 @@ class BrowserDatabase(private val context: Context) : SQLiteOpenHelper(
         return true
     }
 
-    fun saveLastUrl(url: String) {
-        val values = ContentValues().apply { put("last_url", url) }
+    fun saveLastUrl(url: String, chromium: Boolean? = null) {
+        val values = ContentValues().apply {
+            put("last_url", url)
+            if (chromium == null) putNull("last_chromium") else put("last_chromium", if (chromium) 1 else 0)
+        }
         writableDatabase.update("browser_state", values, "id = 1", null)
     }
+
+    fun lastSessionPage(): Pair<String, Boolean?>? =
+        readableDatabase.rawQuery("SELECT last_url, last_chromium FROM browser_state WHERE id = 1", null).use { row ->
+            if (!row.moveToFirst() || row.isNull(0) || row.getString(0).isBlank()) null
+            else row.getString(0) to if (row.isNull(1)) null else (row.getInt(1) != 0)
+        }
 
     fun getLastUrl(): String? {
         readableDatabase.query("browser_state", arrayOf("last_url"), "id = 1", null, null, null, null).use { cursor ->
@@ -645,7 +656,7 @@ class BrowserDatabase(private val context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DB_NAME = "browser.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
         private val SITE_METADATA_COLUMNS = arrayOf(
             "site_key", "original_url", "canonical_url", "start_url", "scope", "title", "name",
             "short_name", "icon_url", "icon_local_path", "icon_source", "icon_quality",
