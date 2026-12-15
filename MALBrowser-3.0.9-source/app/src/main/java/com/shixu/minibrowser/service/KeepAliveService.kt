@@ -58,7 +58,13 @@ class KeepAliveService : Service() {
                 val url = intent.getStringExtra(EXTRA_URL)
                 if (backgroundActive && !url.isNullOrBlank()) loadIfNeeded(url)
             }
-            else -> resumeBackgroundWebView(database?.getLastUrl())
+            else -> {
+                val last = database?.lastSessionPage()
+                val legacy = last != null && (last.second == false ||
+                    (last.second == null && database?.isLegacyPage(last.first) == true &&
+                        !BrowserPrefs.isChromiumMigratedUrl(this, last.first)))
+                if (legacy) resumeBackgroundWebView(last?.first) else pauseBackgroundWebView()
+            }
         }
         return START_STICKY
     }
@@ -86,7 +92,6 @@ class KeepAliveService : Service() {
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    if (UrlTools.isHttpOrHttps(url)) database?.saveLastUrl(url)
                     view.evaluateJavascript(NativeWebBridge.injectionScript(), null)
                     super.onPageFinished(view, url)
                 }
