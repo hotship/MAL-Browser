@@ -120,7 +120,7 @@ class SettingsActivity : AppCompatActivity() {
             setOnCheckedChangeListener { _, enabled -> BrowserPrefs.setFloatingControls(this@SettingsActivity, enabled) }
         }
         parent.addView(floating, parent.indexOfChild(gap) + 1)
-        parent.addView(MalUi(this).label("关闭后，全屏时按系统返回键可显示底栏。", 12), parent.indexOfChild(floating) + 1)
+        parent.addView(MalUi(this).label("开启时，点悬浮球选择「显示底栏」。关闭后，双指同时轻点网页即可开关底栏。底栏展开时，按返回先收起底栏。", 12), parent.indexOfChild(floating) + 1)
         gap.setOnClickListener { TopGap.show(this) }
         fun measureCache(clean: Boolean = false) {
             cache.isEnabled = false

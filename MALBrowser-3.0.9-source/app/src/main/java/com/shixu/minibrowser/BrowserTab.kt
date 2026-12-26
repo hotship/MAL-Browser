@@ -81,12 +81,42 @@ internal class BrowserTab private constructor(
     fun copyContextAnchor(out: android.graphics.Rect) = out.set(contextAnchor)
 
     private var lastTouchAt = 0L
+    private val toolbarTap = TwoFingerTap(android.view.ViewConfiguration.get(context).scaledTouchSlop.toFloat())
+    var onToolbarTap: (() -> Unit)? = null
+        set(value) {
+            if (value == null) toolbarTap.cancel()
+            field = value
+        }
+
+    private fun isToolbarTap(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> toolbarTap.start(event.eventTime, event.getPointerId(0), event.x, event.y)
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                val i = event.actionIndex
+                toolbarTap.add(event.eventTime, event.getPointerId(i), event.getX(i), event.getY(i))
+            }
+            MotionEvent.ACTION_CANCEL -> toolbarTap.cancel()
+        }
+        for (i in 0 until event.pointerCount) {
+            toolbarTap.track(event.getPointerId(i), event.getX(i), event.getY(i))
+        }
+        return event.actionMasked == MotionEvent.ACTION_UP && toolbarTap.finish(event.eventTime)
+    }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             val x = event.x.toInt()
             val y = event.y.toInt()
             contextAnchor.set(x, y, x + 1, y + 1)
+        }
+        val toggle = onToolbarTap
+        if (toggle != null && isToolbarTap(event)) {
+            // The page has seen the pointer stream. End it without clicking a link underneath.
+            val cancel = MotionEvent.obtain(event)
+            cancel.action = MotionEvent.ACTION_CANCEL
+            try { super.dispatchTouchEvent(cancel) } finally { cancel.recycle() }
+            toggle()
+            return true
         }
         if (event.actionMasked == MotionEvent.ACTION_UP) lastTouchAt = android.os.SystemClock.elapsedRealtime()
         return super.dispatchTouchEvent(event)
@@ -335,6 +365,7 @@ internal class BrowserTab private constructor(
         removeCallbacks(loadTimeout)
         clearPageStatus()
         onReturnHome = null
+        onToolbarTap = null
         if (legacy != null) {
             if (!rendererGone) {
                 legacy.stopLoading()

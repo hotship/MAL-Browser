@@ -129,6 +129,9 @@ open class MainActivity : AppCompatActivity() {
     private val pendingLocalStorageOrigins = mutableSetOf<String>()
 
     private var fullscreen = false
+    private var pageFullscreenOwner: BrowserTab? = null
+    private var toolbarAction = View.NO_ID
+    private var viewportRefreshPending = false
     private val localSites by lazy { LocalSites(this) }
 
     private var shortcutMode = false
@@ -136,6 +139,8 @@ open class MainActivity : AppCompatActivity() {
     private var lastPageTitle: String = ""
     private var lastFavicon: Bitmap? = null
     private var currentCategory = "未分类"
+    private lateinit var homeEditBar: View
+    private val editingHome get() = homeEditBar.visibility == View.VISIBLE
     private var browserVisible = false
     private var mainRendererGone = false
     private var startupFailed = false
@@ -300,6 +305,9 @@ open class MainActivity : AppCompatActivity() {
             return
         }
         exportId = savedInstanceState?.getString("local_export_id")
+        savedInstanceState?.getString("mal_import_mode")?.let { mode ->
+            pendingImportMode = LocalSites.ImportMode.values().firstOrNull { it.name == mode } ?: LocalSites.ImportMode.AUTO
+        }
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
         database = BrowserDatabase(this)
@@ -381,15 +389,15 @@ open class MainActivity : AppCompatActivity() {
 
         if (!shortcutLaunch && lastCrash == null && intent.action == Intent.ACTION_MAIN) {
             val notices = getSharedPreferences("release_notices", MODE_PRIVATE)
-            if (!notices.getBoolean("seen_3_0_20", false)) {
-                MalDialog(this).setTitle("已更新至 MAL 3.0.20")
-                    .setMessage("继续从原入口使用小手机。此次更新加强了登录 Cookie 保存，改进了网页内导出和 Discord 跳转。已退出登录时，请先备份并保留原网页。详细说明见设置里的更新日志。")
+            if (!notices.getBoolean("seen_3_0_21", false)) {
+                MalDialog(this).setTitle("已更新至 MAL 3.0.21")
+                    .setMessage("首页点铅笔，再点图标就能编辑。全屏关闭悬浮球后，用两根手指同时轻点网页开关底栏，返回键不再唤起底栏。请保留原网页入口，重要存档建议先备份。")
                     .setNegativeButton("继续使用", null)
                     .setPositiveButton("先做完整备份") { _, _ ->
                         startActivity(Intent(this, FullArchiveActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         (application as MinimalBrowserApp).closeForArchive()
                     }.show()
-                notices.edit().putBoolean("seen_3_0_20", true).apply()
+                notices.edit().putBoolean("seen_3_0_21", true).apply()
             }
         }
         if (lastCrash != null) CrashDiagnostics.acknowledgeLaunchCrash(this, lastCrash)
@@ -439,6 +447,8 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        // The last IME frame may belong to a window that was stopped mid-animation.
+        lastImeBottom = 0
         if (startupFailed || !::activeWeb.isInitialized) return
         if (!mainRendererGone) runCatching { activeWeb.onResume() }
         syncChromiumPageVisibility()
@@ -460,6 +470,8 @@ open class MainActivity : AppCompatActivity() {
                 refreshHome()
             }
             applySystemUiMode()
+            ViewCompat.requestApplyInsets(binding.root)
+            if (fullscreen || shortcutMode) scheduleViewportRefresh()
         }.onFailure(::showStartupFailure)
         if (resumed.isFailure) return
         BackupScheduler.rescheduleAll(this)
@@ -486,6 +498,7 @@ open class MainActivity : AppCompatActivity() {
         }
         outState.putBoolean("current_engine", activeWeb.isChromium)
         outState.putString("local_export_id", exportId)
+        outState.putString("mal_import_mode", pendingImportMode.name)
         pages.saveState(outState)
         val restorable = tabs.filterNot { it in storageCheckTabs }.mapNotNull { page -> tabUrls[page]?.takeIf { shouldStorePageUrl(page, it) }?.let { page to it } }
         outState.putBooleanArray("tab_engines", restorable.map { it.first.isChromium }.toBooleanArray())
@@ -624,6 +637,11 @@ open class MainActivity : AppCompatActivity() {
 
     private fun configureSystemInsets() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        // We apply the IME inset once, on the root. Suppress the extra window pan on
+        // Android 11+, keeping adjustResize on Android 10 for compat IME detection.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
@@ -642,30 +660,45 @@ open class MainActivity : AppCompatActivity() {
             )
             val imeType = WindowInsetsCompat.Type.ime()
             val wasTyping = lastImeBottom > 0
-            lastImeBottom = if (insets.isVisible(imeType)) insets.getInsets(imeType).bottom else 0
+            val legacyBarLimit = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R && (fullscreen || shortcutMode))
+                maxOf(lastSystemInsets.bottom, dp(72)) else 0
+            lastImeBottom = keyboardInset(insets.isVisible(imeType), insets.getInsets(imeType).bottom, legacyBarLimit)
             applySystemUiMode()
-            if (wasTyping && lastImeBottom == 0 && browserVisible) {
-                val page = activeWeb
-                page.requestLayout()
-                page.postOnAnimation { page.postOnAnimation {
-                    if (page === activeWeb && !isDestroyed) page.evaluateJavascript(
-                        "window.dispatchEvent(new Event('resize'));window.visualViewport?.dispatchEvent(new Event('resize'));", null)
-                } }
-            }
+            if (wasTyping && lastImeBottom == 0) scheduleViewportRefresh()
             WindowInsetsCompat.CONSUMED
         }
         ViewCompat.requestApplyInsets(binding.root)
     }
 
+    private fun scheduleViewportRefresh() {
+        if (!browserVisible || mainRendererGone || viewportRefreshPending || !::activeWeb.isInitialized) return
+        viewportRefreshPending = true
+        binding.tabHost.requestLayout()
+        // Wait for the window insets and the native Chromium surface to settle.
+        binding.root.postOnAnimation {
+            binding.root.postOnAnimation {
+                viewportRefreshPending = false
+                val page = activeWeb
+                if (!isFinishing && !isDestroyed && !startupFailed && browserVisible && !mainRendererGone &&
+                    page in tabs && page.isShown && page.isAttachedToWindow && pages.screen == null &&
+                    page.width > 0 && page.height > 0 && !page.hasPageError
+                ) {
+                    page.invalidate()
+                    page.evaluateJavascript(
+                        "window.dispatchEvent(new Event('resize'));window.visualViewport?.dispatchEvent(new Event('resize'));", null)
+                }
+            }
+        }
+    }
+
     private fun applySystemUiMode() {
-        if (!::binding.isInitialized) return
+        if (!::binding.isInitialized || !::activeWeb.isInitialized) return
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (binding.root.background !== topEdge) binding.root.background = topEdge
         val stops = edgeStops?.takeIf { browserVisible && edgePage === activeWeb && edgeUrl == activeWeb.url }
         val chrome = stops?.get(TopEdge.STOPS / 2) ?: browserChromeColor
         val gap = if (browserVisible && BrowserPrefs.avoidCutout(this)) dp(BrowserPrefs.topGap(this)) else 0
-        binding.floatButton.visibility = if (browserVisible && (fullscreen || shortcutMode) &&
-            BrowserPrefs.floatingControls(this)) View.VISIBLE else View.GONE
+        syncFullscreenControls()
         if (fullscreen || shortcutMode) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (!fullscreen && BrowserPrefs.showStatusBarInShortcut(this)) {
@@ -708,11 +741,25 @@ open class MainActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (!startupFailed && hasFocus && (shortcutMode || fullscreen)) applySystemUiMode()
+        if (!startupFailed && hasFocus && browserVisible && (shortcutMode || fullscreen)) {
+            applySystemUiMode()
+            ViewCompat.requestApplyInsets(binding.root)
+        }
     }
 
     private fun configureBrowserUi() {
-        binding.manageButton.setOnClickListener { manageHome() }
+        val ui = MalUi(this)
+        homeEditBar = LinearLayout(this).apply {
+            visibility = View.GONE
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(4), dp(12), dp(4))
+            addView(ui.label("点图标编辑网页", 14, true), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(ui.action("更多").apply { setOnClickListener { manageHome() } })
+            addView(ui.action("完成", true).apply { setOnClickListener { setHomeEditing(false) } },
+                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+        }
+        binding.homeScreen.addView(homeEditBar, binding.homeScreen.indexOfChild(binding.homeScroll))
+        binding.manageButton.setOnClickListener { setHomeEditing(!editingHome) }
         binding.searchButton.setOnClickListener { searchHome() }
         binding.addWebsiteButton.setOnClickListener { addPanel() }
         binding.homeTabButton.setOnClickListener { showHome() }
@@ -739,12 +786,10 @@ open class MainActivity : AppCompatActivity() {
                 when {
                     lastImeBottom > 0 -> WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
                     pages.back() -> Unit
-                    browserVisible && (fullscreen || shortcutMode) && !BrowserPrefs.floatingControls(this@MainActivity) &&
-                        binding.browserHeader.visibility != View.VISIBLE -> {
-                        binding.urlInput.setText(activeWeb.url ?: tabUrls[activeWeb].orEmpty())
-                        binding.browserHeader.visibility = View.VISIBLE
-                    }
-                    activeWeb.canGoBack() && browserVisible -> activeWeb.goBack()
+                    editingHome -> setHomeEditing(false)
+                    browserVisible && (fullscreen || shortcutMode) && binding.browserHeader.visibility == View.VISIBLE ->
+                        setToolbarVisible(false)
+                    browserVisible && !mainRendererGone && activeWeb.canGoBack() -> activeWeb.goBack()
                     browserVisible && activeWeb in popupOpeners -> closeTab(activeWeb)
                     shortcutMode -> finish()
                     browserVisible -> showHome()
@@ -1215,7 +1260,16 @@ open class MainActivity : AppCompatActivity() {
             }
 
             override fun onFullscreenChanged(browser: CefriumBrowser, fullscreen: Boolean) {
-                setFullscreen(fullscreen)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !browserVisible || !isActiveTab(tab) || tab !in tabs) return@runOnUiThread
+                    // A page may exit HTML fullscreen without owning MAL's immersive or shortcut mode.
+                    if (fullscreen) {
+                        if (!this@MainActivity.fullscreen && !shortcutMode) {
+                            setFullscreen(true)
+                            pageFullscreenOwner = tab
+                        } else setToolbarVisible(false)
+                    } else if (pageFullscreenOwner === tab) setFullscreen(false)
+                }
             }
 
             override fun onPermissionRequest(browser: CefriumBrowser, request: CefriumPermissionRequest) {
@@ -1352,7 +1406,7 @@ open class MainActivity : AppCompatActivity() {
                     return true
                 }
                 if (UrlTools.isHttpOrHttps(url) && request.isForMainFrame && isActiveTab(tab) &&
-                    tab !in popupOpeners && authorizationFor(tab) == null &&
+                    tab !in storageCheckTabs && tab !in popupOpeners && authorizationFor(tab) == null &&
                     !WebAuthorization.isOAuthResponse(url) &&
                     BrowserPrefs.isChromiumMigratedUrl(this@MainActivity, url)
                 ) {
@@ -1604,34 +1658,25 @@ open class MainActivity : AppCompatActivity() {
         } else showBrowserUi()
     }
 
-    private fun applyDisplayMode(shortcutMode: Boolean) {
+    private fun applyDisplayMode(shortcutMode: Boolean, immersive: Boolean = false) {
         this.shortcutMode = shortcutMode
+        fullscreen = immersive && !shortcutMode
         browserVisible = true
         syncChromiumPageVisibility()
         releaseHomeGrid()
         binding.homeScreen.visibility = View.GONE
         binding.browserScreen.visibility = View.VISIBLE
-        val ui = if (shortcutMode) View.GONE else View.VISIBLE
-        binding.browserHeader.visibility = ui
-
+        setToolbarVisible(!shortcutMode && !fullscreen)
         applySystemUiMode()
     }
 
-    private fun showBrowserUi() {
-        fullscreen = false
-        binding.floatButton.visibility = View.GONE
-        shortcutMode = false
-        browserVisible = true
-        syncChromiumPageVisibility()
-        releaseHomeGrid()
-        binding.homeScreen.visibility = View.GONE
-        binding.browserScreen.visibility = View.VISIBLE
-        binding.browserHeader.visibility = View.VISIBLE
-        applySystemUiMode()
-    }
+    private fun showBrowserUi() = applyDisplayMode(false)
 
     private fun showHome() {
+        setHomeEditing(false)
         if (browserVisible && !mainRendererGone) pages.capture(activeWeb)
+        releaseAddressFocus()
+        pageFullscreenOwner = null
         pages.clear()
         shortcutMode = false
         fullscreen = false
@@ -1659,6 +1704,7 @@ open class MainActivity : AppCompatActivity() {
         visibleHomeIcons.clear()
         gridGeneration++
         if (!::binding.isInitialized) return
+        setHomeEditing(false)
         binding.websiteList.removeAllViews()
         homeWebsites.clear()
     }
@@ -1668,6 +1714,7 @@ open class MainActivity : AppCompatActivity() {
         if (normalized == null) {
             Toast.makeText(this, R.string.invalid_url, Toast.LENGTH_SHORT).show(); return
         }
+        releaseAddressFocus()
         openUrl(normalized)
     }
 
@@ -1767,6 +1814,7 @@ open class MainActivity : AppCompatActivity() {
                 binding.websiteList.addView(createWebsiteCard(site, iconPaths))
                 if (System.nanoTime() - start >= 4_000_000L) break
             }
+            scheduleHomeIcons()
             if (next < websites.size) binding.websiteList.postOnAnimation { appendBatch() }
         }
         appendBatch()
@@ -1860,6 +1908,11 @@ open class MainActivity : AppCompatActivity() {
 
         // Launcher-style item: no outer card. Only a rounded-square icon and its name remain,
         // matching Android home-screen/PWA shortcuts while preserving drag sorting and the menu.
+        val onSiteClick = View.OnClickListener { view ->
+            if (view.isAttachedToWindow && !browserVisible && site.category == currentCategory) {
+                if (editingHome) editSite(site, iconPaths) else newTab(site.url)
+            }
+        }
         val item = FrameLayout(this).apply {
             tag = site.id
             setPadding(dp(2), dp(4), dp(2), dp(5))
@@ -1869,11 +1922,11 @@ open class MainActivity : AppCompatActivity() {
                 columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
                 setMargins(dp(1), 0, dp(1), dp(7))
             }
-            setOnClickListener { newTab(site.url) }
+            setOnClickListener(onSiteClick)
             setOnLongClickListener { view ->
-                view.alpha = 0.62f
+                if (binding.websiteList.childCount != homeWebsites.size) return@setOnLongClickListener true
                 val data = ClipData.newPlainText("mal-site", site.id.toString())
-                view.startDragAndDrop(data, View.DragShadowBuilder(view), site.id, 0)
+                if (view.startDragAndDrop(data, View.DragShadowBuilder(view), site.id, 0)) view.alpha = 0.62f
                 true
             }
         }
@@ -1904,7 +1957,7 @@ open class MainActivity : AppCompatActivity() {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
             setPadding(dp(2), dp(6), dp(2), 0)
-            setOnClickListener { newTab(site.url) }
+            setOnClickListener(onSiteClick)
             // Keep the launcher-like appearance clean: long-press the name for management,
             // long-press the icon/empty area to drag-sort.
             setOnLongClickListener { showWebsiteMenu(site); true }
@@ -2187,7 +2240,7 @@ open class MainActivity : AppCompatActivity() {
             "网页通知" to ::notificationSettings,
             "获取/重新读取图标和名称" to { refreshCurrentPageIdentity() }
         )
-        if (expanded) items += "收起底栏" to { binding.browserHeader.visibility = View.GONE }
+        if (expanded) items += "收起底栏" to { setToolbarVisible(false) }
         MalDialog(this).setTitle("网页菜单")
             .setItems(items.map { it.first }.toTypedArray()) { _, which -> items[which].second() }
             .show()
@@ -2417,6 +2470,7 @@ open class MainActivity : AppCompatActivity() {
         deferredLoads.remove(tab)
         val brokenUrl = tabUrls.remove(tab)
         chromiumMetadataRequestedUrls.remove(tab)
+        storageCheckTabs.remove(tab)
         tabs.remove(tab)
         val opener = removePopupState(tab)
         if (clearancePage === tab) clearancePage = null
@@ -2568,6 +2622,7 @@ open class MainActivity : AppCompatActivity() {
                 }
                 if (path != null && metadata.iconLocalPath == path) {
                     database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
+                        if (SiteIconSources.isManuallySelected(shortcut.iconPath)) return@forEach
                         val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
                         val updated = shortcut.copy(iconPath = shortcutPath)
                         database.upsertShortcut(updated)
@@ -3133,14 +3188,18 @@ open class MainActivity : AppCompatActivity() {
             pendingWebPermissionRequest = null
             denyPendingCefriumPermission(activeWeb)
         }
-        val stayImmersive = browserVisible && fullscreen
+        val stayPinned = browserVisible && shortcutMode && activeWeb === page
+        val stayImmersive = browserVisible && fullscreen && (pageFullscreenOwner == null || pageFullscreenOwner === page)
+        if (activeWeb !== page) {
+            activeWeb.onToolbarTap = null
+            pageFullscreenOwner = null
+        }
         activeWeb = page
         mainRendererGone = false
         for (tab in tabs) tab.visibility = if (tab === page) View.VISIBLE else View.GONE
         runCatching { page.onResume() }
         if (deferredLoads.remove(page)) tabUrls[page]?.let(page::loadUrl)
-        showBrowserUi()
-        if (stayImmersive) setFullscreen(true)
+        applyDisplayMode(stayPinned, stayImmersive)
         binding.urlInput.setText(page.url ?: tabUrls[page].orEmpty())
         binding.loadingProgress.visibility = View.GONE
         lastPageTitle = page.title.orEmpty()
@@ -3164,7 +3223,12 @@ open class MainActivity : AppCompatActivity() {
         denyPendingCefriumPermission(page)
         tabs.remove(page)
         storageCheckTabs.remove(page)
-        if (activeWeb === page) {
+        chromiumMetadataRequestedUrls.remove(page)
+        if (activeWeb === page && !browserVisible) {
+            // Closing a tab behind the home grid must not navigate away or load a deferred tab.
+            activeWeb = tabs[index.coerceAtMost(tabs.lastIndex)]
+            mainRendererGone = false
+        } else if (activeWeb === page) {
             if (opener != null && opener.tab in tabs) returnToPopupOpener(opener)
             else selectTab(tabs[index.coerceAtMost(tabs.lastIndex)])
         }
@@ -3179,7 +3243,7 @@ open class MainActivity : AppCompatActivity() {
         pages.forget(page)
         runCatching { page.destroy(browserAlreadyClosing = browserAlreadyClosing) }
         updateNavButtons()
-        if (tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) showHome()
+        if (browserVisible && tabs.size == 1 && activeWeb.url == null && activeWeb !in tabUrls) showHome()
     }
 
     private fun showTabs() {
@@ -3188,11 +3252,63 @@ open class MainActivity : AppCompatActivity() {
             { if (it in tabs) selectTab(it) }, { closeTab(it) }, { addPanel() })
     }
     private fun setFullscreen(enabled: Boolean) {
+        pageFullscreenOwner = null
         shortcutMode = false
         fullscreen = enabled
-        binding.browserHeader.visibility = if (enabled) View.GONE else View.VISIBLE
-
+        setToolbarVisible(!enabled)
         applySystemUiMode()
+    }
+
+    private fun releaseAddressFocus() {
+        if (!binding.urlInput.hasFocus()) return
+        WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
+        binding.urlInput.clearFocus()
+    }
+
+    private fun setToolbarVisible(visible: Boolean) {
+        val bar = binding.browserHeader
+        val overlay = fullscreen || shortcutMode
+        val reserved = if (overlay) 0 else bar.layoutParams.height
+        val resized = binding.browserContent.paddingBottom != reserved
+        if (!visible) releaseAddressFocus()
+        if (visible && bar.visibility != View.VISIBLE && !mainRendererGone) {
+            binding.urlInput.setText(activeWeb.url ?: tabUrls[activeWeb].orEmpty())
+        }
+        bar.visibility = if (visible) View.VISIBLE else View.GONE
+        binding.browserContent.setPadding(0, 0, 0, reserved)
+        syncFullscreenControls()
+        ViewCompat.requestApplyInsets(binding.root)
+        if (resized) scheduleViewportRefresh()
+    }
+
+    private val toggleToolbar: () -> Unit = {
+        if (browserVisible && !mainRendererGone && (fullscreen || shortcutMode) && pages.screen == null) {
+            setToolbarVisible(binding.browserHeader.visibility != View.VISIBLE)
+        }
+    }
+
+    private fun syncFullscreenControls() {
+        val expanded = browserVisible && (fullscreen || shortcutMode)
+        val floating = expanded && BrowserPrefs.floatingControls(this)
+        // The bar already provides a menu. Hide the ball while it is open, retaining its drag position.
+        binding.floatButton.visibility = if (floating && binding.browserHeader.visibility != View.VISIBLE)
+            View.VISIBLE else View.GONE
+        val useGesture = expanded && !floating
+        activeWeb.onToolbarTap = if (useGesture) toggleToolbar else null
+        if (useGesture && toolbarAction == View.NO_ID) {
+            toolbarAction = ViewCompat.addAccessibilityAction(binding.browserScreen, "显示或收起全屏底栏") { _, _ ->
+                toggleToolbar()
+                true
+            }
+            val hints = getSharedPreferences("release_notices", MODE_PRIVATE)
+            if (!hints.getBoolean("two_finger_toolbar", false)) {
+                Toast.makeText(this, "双指同时轻点网页，可显示或收起底栏", Toast.LENGTH_LONG).show()
+                hints.edit().putBoolean("two_finger_toolbar", true).apply()
+            }
+        } else if (!useGesture && toolbarAction != View.NO_ID) {
+            ViewCompat.removeAccessibilityAction(binding.browserScreen, toolbarAction)
+            toolbarAction = View.NO_ID
+        }
     }
 
     private fun showPageZoom() {
@@ -3208,15 +3324,18 @@ open class MainActivity : AppCompatActivity() {
 
     private fun configureFloatingButton() {
         val ball = binding.floatButton
+        ball.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val root = binding.root
+            val left = root.paddingLeft.toFloat()
+            val top = root.paddingTop.toFloat()
+            ball.x = ball.x.coerceIn(left, maxOf(left, (root.width - root.paddingRight - ball.width).toFloat()))
+            ball.y = ball.y.coerceIn(top, maxOf(top, (root.height - root.paddingBottom - ball.height).toFloat()))
+        }
         ball.setOnClickListener {
-            MalDialog(this).setItems(arrayOf("退出全屏", if (binding.browserHeader.visibility == View.VISIBLE) "收起底栏" else "显示底栏", "刷新", "返回主页", "网页缩放 · ${activeWeb.pageZoom}%")) { _, i ->
+            MalDialog(this).setItems(arrayOf("退出全屏", "显示底栏", "刷新", "返回主页", "网页缩放 · ${activeWeb.pageZoom}%")) { _, i ->
                 when (i) {
                     0 -> setFullscreen(false)
-                    1 -> {
-                        binding.browserHeader.visibility = if (binding.browserHeader.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-                        if (binding.browserHeader.visibility == View.VISIBLE)
-                            ball.translationY = -dp(48).toFloat()
-                    }
+                    1 -> setToolbarVisible(true)
                     2 -> activeWeb.reload()
                     3 -> showHome()
                     4 -> showPageZoom()
@@ -3252,19 +3371,21 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setHomeEditing(editing: Boolean) {
+        if (!::homeEditBar.isInitialized || editingHome == editing) return
+        homeEditBar.visibility = if (editing) View.VISIBLE else View.GONE
+        binding.manageButton.contentDescription = if (editing) "完成编辑" else "编辑"
+    }
+
     private fun manageHome() {
         MalDialog(this).setTitle("编辑首页")
-            .setItems(arrayOf("编辑网页", "批量操作", "新建分类", "管理分类", "已打开的标签页", "检测网页并自选图标")) { _, index ->
+            .setItems(arrayOf("批量操作", "新建分类", "管理分类", "已打开的标签页", "检测网页并自选图标")) { _, index ->
                 when (index) {
-                    0 -> {
-                        val sites = database.getWebsites()
-                        MalDialog(this).setTitle("选择网页").setItems(sites.map { it.title }.toTypedArray()) { _, i -> showWebsiteMenu(sites[i]) }.show()
-                    }
-                    1 -> batchSites()
-                    2 -> showAddCategoryDialog()
-                    3 -> showManageCategoryDialog()
-                    4 -> showTabs()
-                    5 -> startActivity(Intent(this, SiteTestActivity::class.java))
+                    0 -> batchSites()
+                    1 -> showAddCategoryDialog()
+                    2 -> showManageCategoryDialog()
+                    3 -> showTabs()
+                    4 -> startActivity(Intent(this, SiteTestActivity::class.java))
                 }
             }.show()
     }
@@ -3273,7 +3394,7 @@ open class MainActivity : AppCompatActivity() {
         val sites = database.getWebsites()
         val checked = BooleanArray(sites.size)
         MalDialog(this).setTitle("选择多个网页")
-            .setMultiChoiceItems(sites.map { it.title }.toTypedArray(), checked) { _, i, value -> checked[i] = value }
+            .setMultiChoiceItems(sites.map(HomeSites::label).toTypedArray(), checked) { _, i, value -> checked[i] = value }
             .setPositiveButton("下一步") { _, _ ->
                 val chosen = sites.filterIndexed { i, _ -> checked[i] }
                 if (chosen.isEmpty()) return@setPositiveButton
@@ -3291,12 +3412,12 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun searchHome() {
-        val input = EditText(this).apply { hint = "输入网页名称"; isSingleLine = true }
+        val input = EditText(this).apply { hint = "输入网页名称或网址"; isSingleLine = true }
         val list = android.widget.ListView(this)
         val sites = database.getWebsites()
         fun filter(query: String) {
-            val matches = sites.filter { it.title.contains(query, ignoreCase = true) }
-            list.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, matches.map { it.title + " · " + it.category })
+            val matches = HomeSites.search(sites, query)
+            list.adapter = android.widget.ArrayAdapter(this, android.R.layout.simple_list_item_1, matches.map(HomeSites::label))
             list.tag = matches
         }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(input); addView(list) }
@@ -3306,7 +3427,7 @@ open class MainActivity : AppCompatActivity() {
         list.setOnItemClickListener { _, _, i, _ ->
             val site = (list.tag as List<*>)[i] as SavedWebsite
             dialog.dismiss()
-            newTab(site.url)
+            if (editingHome) editSite(site) else newTab(site.url)
         }
         dialog.show()
     }
@@ -3351,25 +3472,47 @@ open class MainActivity : AppCompatActivity() {
         })
     }
 
-    private fun editSite(site: SavedWebsite) {
+    private fun editSite(site: SavedWebsite, iconPaths: List<String> = listOfNotNull(site.iconPath)) {
         val name = EditText(this).apply { setText(site.title); isSingleLine = true; hint = "网页名称" }
-        val url = EditText(this).apply { setText(site.url); isSingleLine = true; hint = "网址" }
+        val url = EditText(this).apply {
+            setText(site.url)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            hint = "网址"
+        }
         val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(url) }
         var chosen: Bitmap? = null
         val image = ImageView(this)
         fields.addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
-        loadStoredIconInto(image, site, listOfNotNull(site.iconPath))
+        loadStoredIconInto(image, site, iconPaths)
         addIconPicker(fields, image) { image.tag = null; chosen = it }
-        MalDialog(this).setTitle("编辑网页").setView(fields).setPositiveButton("保存") { _, _ ->
+        val dialog = MalDialog(this).setTitle("编辑网页").setView(android.widget.ScrollView(this).apply { addView(fields) })
+            .setPositiveButton("保存", null).setNegativeButton("取消", null).show()
+        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
             val target = UrlTools.normalize(url.text.toString())
+            if (name.text.isBlank() || target == null) {
+                Toast.makeText(this, "请检查名称和网址", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!HomeSites.sameEntry(site, database.getWebsiteByUrl(site.url))) {
+                Toast.makeText(this, "原网页已变更，请重新选择", Toast.LENGTH_SHORT).show()
+                dialog.dismiss()
+                refreshHome()
+                return@setOnClickListener
+            }
             val custom = chosen?.let { saveWebsiteIcon("custom_" + UUID.randomUUID(), it) }
-            if ((chosen != null && custom == null) || name.text.isBlank() || target == null ||
+            if ((chosen != null && custom == null) ||
                 !database.editWebsite(site, name.text.toString().trim(), target, custom)) {
                 custom?.let { resolveStoredIcon(it).delete() }
-                Toast.makeText(this, "请检查名称、网址或重复记录", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "图标保存失败或网址已存在", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
             }
+            database.getConfirmedShortcuts().filter { it.url == target }.forEach { shortcut ->
+                runCatching { ShortcutManagerHelper.updateShortcut(this, shortcut) }
+            }
+            dialog.dismiss()
             refreshHome()
-        }.setNegativeButton("取消", null).show()
+        }
     }
 
     private fun pickCategory(action: (String) -> Unit) {
@@ -3600,11 +3743,11 @@ open class MainActivity : AppCompatActivity() {
         browser: CefriumBrowser,
         pageUrl: String
     ) {
-        if (pageUrl.isBlank() || browser.isClosed()) return
+        if (tab !in tabs || pageUrl.isBlank() || browser.isClosed()) return
         if (chromiumMetadataRequestedUrls[tab] == pageUrl) return
         chromiumMetadataRequestedUrls[tab] = pageUrl
         SiteIdentityHelper.requestChromiumPageMeta(browser, pageUrl) { meta ->
-            if (isDestroyed || browser.isClosed() || browser.url != pageUrl) return@requestChromiumPageMeta
+            if (isDestroyed || tab !in tabs || browser.isClosed() || browser.url != pageUrl) return@requestChromiumPageMeta
             val fallback = meta?.bestTitle ?: browser.title.orEmpty()
             val localInfo = readLocalIdentity(pageUrl, fallback)
             val title = localInfo?.title?.takeIf { it.isNotBlank() }
@@ -3690,9 +3833,11 @@ open class MainActivity : AppCompatActivity() {
         tab.setFavicon(bitmap)
         if (isActiveTab(tab)) lastFavicon = bitmap
         database.getAllShortcuts().filter { it.url == pageUrl }.forEach { shortcut ->
+            if (SiteIconSources.isManuallySelected(shortcut.iconPath)) return@forEach
             val shortcutPath = saveShortcutIcon(shortcut.shortcutId, bitmap) ?: return@forEach
             val updated = shortcut.copy(
-                title = if (localSite && !title.isNullOrBlank() && shortcut.title == saved?.title) title else shortcut.title,
+                title = if (localSite && !title.isNullOrBlank() && shortcut.title == saved?.title &&
+                    shortcut.title == localIndex.getString(pageUrl, null)) title else shortcut.title,
                 iconPath = shortcutPath
             )
             database.upsertShortcut(updated)
@@ -3809,7 +3954,8 @@ open class MainActivity : AppCompatActivity() {
             ))
         }
         database.getAllShortcuts().filter { it.url == url }.forEach { shortcut ->
-            val iconPath = if (acceptedIcon) saveShortcutIcon(shortcut.shortcutId, bitmap) ?: shortcut.iconPath
+            val iconPath = if (acceptedIcon && !SiteIconSources.isManuallySelected(shortcut.iconPath))
+                saveShortcutIcon(shortcut.shortcutId, bitmap) ?: shortcut.iconPath
                 else shortcut.iconPath
             val updated = shortcut.copy(
                 title = resolvedTitle.ifBlank { shortcut.title },
@@ -4042,9 +4188,9 @@ open class MainActivity : AppCompatActivity() {
 
     private fun localMenu() {
         val urls = localIndex.all.keys.sortedBy { localIndex.getString(it, "") }
-        val labels = listOf("导入 HTML 或 ZIP") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
+        val labels = listOf("导入本地网页") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
         MalDialog(this).setTitle("本地网页").setItems(labels.toTypedArray()) { _, i ->
-            if (i == 0) importPicker.launch(arrayOf("*/*"))
+            if (i == 0) showLocalImportOptions()
             else {
                 val url = urls[i - 1]
                 val title = localIndex.getString(url, "本地网页").orEmpty()
