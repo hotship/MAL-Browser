@@ -163,7 +163,7 @@ internal class AddWebsitePage(
     }
 
     private inner class IdentityFields(parent: LinearLayout, val state: AddDraft.Identity) {
-        val name = input("输入网页名称")
+        val name = input("输入名称")
         private val image = ImageView(context).apply { styleWebsiteIcon() }
         private var suggesting = false
 
@@ -306,11 +306,17 @@ internal class AddWebsitePage(
         status.compoundDrawablePadding = dp(6)
         ui.append(online, status, 10)
         val save = ui.action("保存到首页", true)
-        webActions.addView(ui.action("直接打开").apply {
+        val direct = ui.action("直接打开").apply {
             background = ui.shape(soft, 14)
             setOnClickListener { submit(open) }
-        }, RowParams(0, -2, 2f))
-        webActions.addView(save, RowParams(0, -2, 3f).apply { marginStart = dp(10) })
+        }
+        // Reserve room for both labels at accessibility font sizes on narrow screens.
+        val largeText = save.textSize > dp(19)
+        if (largeText) {
+            for (button in listOf(direct, save)) button.setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        webActions.addView(direct, RowParams(0, -2, if (largeText) 4f else 2f))
+        webActions.addView(save, RowParams(0, -2, if (largeText) 5f else 3f).apply { marginStart = dp(10) })
         bindOnline(save)
 
         chooser.section("选择导入方式")
