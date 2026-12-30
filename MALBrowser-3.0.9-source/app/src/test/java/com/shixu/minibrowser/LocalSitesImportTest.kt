@@ -37,6 +37,7 @@ class LocalSitesImportTest {
         )
 
         assertEquals(listOf("index.html"), imported.entries)
+        assertEquals(archive.size.toLong(), imported.sourceBytes)
         assertTrue(File(imported.folder, "index.html").isFile)
         assertEquals("body{color:#333}", File(imported.folder, "assets/site.css").readText())
         assertEquals("window.demoLoaded=true", File(imported.folder, "assets/app.js").readText())
@@ -116,6 +117,35 @@ class LocalSitesImportTest {
         } catch (expected: IllegalArgumentException) {
             assertTrue(expected.message.orEmpty().contains("HTML"))
         }
+    }
+
+    @Test
+    fun htmlKeepsTheSourceSizeAndUsesTheStagedEntry() {
+        val html = "<html>时序</html>".toByteArray()
+        val site = LocalSites(root).import(html.inputStream(), "时序.html", LocalSites.ImportMode.HTML)
+        assertEquals(html.size.toLong(), site.sourceBytes)
+        assertEquals("index.html", site.preferredEntry())
+    }
+
+    @Test
+    fun directoryPreviewCountsBytesAndCanChooseTheOnlyNestedIndex() {
+        val content = "<html>hello</html>".toByteArray()
+        val site = LocalSites(root).importDirectory(
+            listOf("help.htm", "www/Index.HTML", "www/script.js").map { path ->
+                LocalSites.ImportSource(path, openStream = { content.inputStream() })
+            }
+        )
+        assertEquals(content.size * 3L, site.sourceBytes)
+        assertEquals("www/Index.HTML", site.preferredEntry())
+    }
+
+    @Test
+    fun entryChoicePrefersRootAndDefersAmbiguousSitesToTheUser() {
+        fun preferred(vararg files: String) = LocalSites.Imported(root, files.toList()).preferredEntry()
+        assertEquals("INDEX.htm", preferred("dir/index.html", "INDEX.htm", "a.html"))
+        assertEquals("start.html", preferred("start.html"))
+        assertEquals(null, preferred("a.html", "b.html"))
+        assertEquals(null, preferred("a/index.html", "b/index.htm"))
     }
 
     private fun zip(vararg entries: Pair<String, String>): ByteArray {
