@@ -118,7 +118,20 @@ internal class LocalSites(private val root: File) {
         val openStream: (() -> InputStream)? = null
     )
 
-    data class Imported(val folder: File, val entries: List<String>) {
+    data class Imported(
+        val folder: File,
+        val entries: List<String>,
+        val sourceBytes: Long = 0L
+    ) {
+        // Preserve relative paths. Only auto-select a nested index when unambiguous.
+        fun preferredEntry(): String? {
+            val indexes = entries.filter {
+                val name = it.substringAfterLast('/')
+                name.equals("index.html", true) || name.equals("index.htm", true)
+            }
+            return indexes.firstOrNull { '/' !in it } ?: indexes.singleOrNull() ?: entries.singleOrNull()
+        }
+
         fun url(entry: String): String = Uri.Builder().scheme("https")
             .authority(folder.name + "-mal.invalid").path("/" + entry).build().toString()
     }
@@ -197,7 +210,7 @@ internal class LocalSites(private val root: File) {
                     Log.i("MALLocalSite", "Import staged: id=" + folder.name +
                         ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
                 }
-                return Imported(folder, entries)
+                return Imported(folder, entries, received)
             } catch (error: Exception) {
                 folder.deleteRecursively()
                 throw error
@@ -268,7 +281,7 @@ internal class LocalSites(private val root: File) {
                 Log.i("MALLocalSite", "Directory import staged: id=" + folder.name +
                     ", files=" + folder.walkTopDown().count { it.isFile } + ", html=" + entries.size)
             }
-            return Imported(folder, entries)
+            return Imported(folder, entries, bytes)
         } catch (error: Exception) {
             folder.deleteRecursively()
             throw error

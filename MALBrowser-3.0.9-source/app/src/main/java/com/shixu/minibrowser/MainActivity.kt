@@ -382,7 +382,7 @@ open class MainActivity : AppCompatActivity() {
         if (lastCrash == null) {
             when (savedInstanceState?.getString("mal_screen")) {
                 "tabs" -> showTabs()
-                "add" -> addPanel(savedInstanceState.getBoolean("mal_add_from_tabs"))
+                "add" -> addPanel(savedInstanceState.getBoolean("mal_add_from_tabs"), savedInstanceState)
             }
             pages.restoreInput(savedInstanceState?.getString("mal_input"))
         }
@@ -536,6 +536,13 @@ open class MainActivity : AppCompatActivity() {
         runCatching { pendingWebPermissionRequest?.deny() }
         pendingWebPermissionRequest = null
         denyPendingCefriumPermission()
+        if (isChangingConfigurations) {
+            pages.addPage?.draft?.let { draft ->
+                // Transfer cleanup responsibility to the recreated Activity.
+                draft.selection?.let { pendingLocalImports.remove(it.site) }
+                retainedAdd.draft = draft
+            }
+        }
         runCatching { pages.clear() }
         probes.toList().forEach { probe -> runCatching { probe.stopLoading(); probe.destroy() } }
         probes.clear()
@@ -1928,10 +1935,7 @@ open class MainActivity : AppCompatActivity() {
         }
         val icon = ImageView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(iconSize), dp(iconSize))
-            setPadding(dp(5), dp(5), dp(5), dp(5))
-            setBackgroundResource(R.drawable.bg_icon_tile)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            clipToOutline = true
+            styleWebsiteIcon()
         }
         content.tag = HomeIcon(icon, site, iconPaths)
         content.addView(icon)
@@ -3421,7 +3425,7 @@ open class MainActivity : AppCompatActivity() {
 
     private var selectedImageCallback: ((Bitmap?) -> Unit)? = null
     private val siteImagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val receive = selectedImageCallback
+        val receive = selectedImageCallback ?: pages.addPage?.let { it::receiveIcon }
         selectedImageCallback = null
         if (receive != null && uri != null) {
             iconDecodeExecutor.execute {
@@ -3469,7 +3473,7 @@ open class MainActivity : AppCompatActivity() {
         }
         val fields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; addView(name); addView(url) }
         var chosen: Bitmap? = null
-        val image = ImageView(this)
+        val image = ImageView(this).apply { styleWebsiteIcon() }
         fields.addView(image, LinearLayout.LayoutParams(dp(56), dp(56)))
         loadStoredIconInto(image, site, iconPaths)
         addIconPicker(fields, image) { image.tag = null; chosen = it }
@@ -3507,10 +3511,41 @@ open class MainActivity : AppCompatActivity() {
         MalDialog(this).setTitle("选择分类").setItems(names.toTypedArray()) { _, i -> action(names[i]) }.show()
     }
 
-    private fun addPanel(fromTabs: Boolean = pages.screen == "tabs") {
-        pages.add(fromTabs, ::showTabs, ::newTab, ::detectWebsitePreview, ::addIconPicker, { preview, title, icon ->
-            pickCategory { category -> saveWebsitePreview(preview, category, title, icon) }
-        }, ::showLocalImportOptions, ::localMenu)
+    private val retainedAdd by lazy {
+        androidx.lifecycle.ViewModelProvider(this)[AddPageRetention::class.java]
+    }
+
+    private fun addPanel(fromTabs: Boolean = pages.screen == "tabs", restore: Bundle? = null) {
+        val draft = retainedAdd.take() ?: AddDraft(currentCategory).apply {
+            localTab = restore?.getBoolean("mal_add_local") == true
+            web.name = restore?.getString("mal_web_name")
+            web.category = restore?.getString("mal_web_category") ?: currentCategory
+            local.category = restore?.getString("mal_local_category") ?: currentCategory
+        }
+        pages.add(fromTabs, ::showTabs) { panel, back ->
+            AddWebsitePage(
+                panel, draft, back, ::newTab, ::detectWebsitePreview,
+                pickIcon = {
+                    try {
+                        siteImagePicker.launch("image/*")
+                    } catch (_: ActivityNotFoundException) {
+                        draft.pickingLocalIcon = null
+                        Toast.makeText(this, "无法打开相册", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                pickCategory = ::pickCategory,
+                saveWebsite = ::saveWebsitePreview,
+                pickSource = ::pickLocalSource,
+                selectEntry = ::switchLocalEntry,
+                discard = { if (it in pendingLocalImports) discardImport(it) },
+                library = ::localMenu,
+                librarySize = { localIndex.all.size }
+            )
+        }
+        draft.selection?.let {
+            pendingLocalImports.add(it.site)
+            finishImport(it)
+        }
     }
 
     private fun saveWebsitePreview(preview: WebsitePreview, category: String, name: String, chosen: Bitmap?) {
@@ -3550,29 +3585,28 @@ open class MainActivity : AppCompatActivity() {
         if (uri != null) importDirectory(uri)
     }
 
-    private fun showLocalImportOptions() {
-        MalDialog(this)
-            .setTitle("导入本地网页")
-            .setMessage("单个 HTML 只导入当前页面；ZIP 和文件夹会完整导入其中的 HTML、JS、CSS、图片、字体及目录结构。")
-            .setItems(arrayOf("单个 HTML 文件", "ZIP 完整网站", "已解压的网站文件夹")) { _, which ->
-                when (which) {
-                    0 -> {
-                        pendingImportMode = LocalSites.ImportMode.HTML
-                        importPicker.launch(arrayOf("text/html", "application/xhtml+xml", "application/octet-stream"))
-                    }
-                    1 -> {
-                        pendingImportMode = LocalSites.ImportMode.ZIP
-                        importPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
-                    }
-                    2 -> importDirectoryPicker.launch(null)
+    private fun pickLocalSource(source: ImportSourceType) {
+        try {
+            when (source) {
+                ImportSourceType.HTML -> {
+                    pendingImportMode = LocalSites.ImportMode.HTML
+                    importPicker.launch(arrayOf("text/html", "application/xhtml+xml", "application/octet-stream", "text/plain"))
                 }
+                ImportSourceType.ZIP -> {
+                    pendingImportMode = LocalSites.ImportMode.ZIP
+                    importPicker.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream", "application/x-zip"))
+                }
+                ImportSourceType.DIRECTORY -> importDirectoryPicker.launch(null)
             }
-            .setNegativeButton("取消", null)
-            .show()
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "未找到系统文件选择器", Toast.LENGTH_LONG).show()
+        } catch (_: SecurityException) {
+            Toast.makeText(this, "系统未允许访问所选文件，请重新选择", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun importDocument(uri: Uri, mode: LocalSites.ImportMode) {
-        val category = currentCategory
+        val page = pages.addPage ?: return
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val status = TextView(this).apply { text = "正在读取本地文件…" }
         val dialog = MalDialog(this).setTitle("导入本地网页").setView(status)
@@ -3595,7 +3629,7 @@ open class MainActivity : AppCompatActivity() {
                         }
                     }
                 } ?: error("无法读取所选文件")
-                site to name.substringBeforeLast('.')
+                site to name.ifBlank { if (mode == LocalSites.ImportMode.ZIP) "网站.zip" else "网页.html" }
             }
             if (cancelled.get() || isDestroyed || isFinishing) {
                 result.getOrNull()?.first?.folder?.deleteRecursively()
@@ -3604,11 +3638,12 @@ open class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (dialog.isShowing) dialog.dismiss()
                 result.onSuccess { (site, name) ->
-                    if (cancelled.get() || isDestroyed || isFinishing) {
+                    if (cancelled.get() || isDestroyed || isFinishing || pages.addPage !== page) {
                         discardImport(site)
                         return@onSuccess
                     }
-                    completeImportedSite(site, name, category)
+                    val source = if (mode == LocalSites.ImportMode.ZIP) ImportSourceType.ZIP else ImportSourceType.HTML
+                    completeImportedSite(site, name, source)
                 }.onFailure {
                     if (!isDestroyed && !cancelled.get()) {
                         Toast.makeText(this, "导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
@@ -3619,16 +3654,7 @@ open class MainActivity : AppCompatActivity() {
     }
 
     private fun importDirectory(uri: Uri) {
-        runCatching {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        val rootDocument = androidx.documentfile.provider.DocumentFile.fromTreeUri(this, uri)
-        if (rootDocument == null || !rootDocument.isDirectory) {
-            Toast.makeText(this, "无法读取所选文件夹。", Toast.LENGTH_LONG).show()
-            return
-        }
-        val category = currentCategory
-        val folderName = rootDocument.name?.takeIf { it.isNotBlank() } ?: "本地网站"
+        val page = pages.addPage ?: return
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
         val status = TextView(this).apply { text = "正在扫描网站文件夹…" }
         val dialog = MalDialog(this).setTitle("导入本地网站文件夹").setView(status)
@@ -3637,6 +3663,9 @@ open class MainActivity : AppCompatActivity() {
 
         importWorker.execute {
             val result = runCatching {
+                val rootDocument = androidx.documentfile.provider.DocumentFile.fromTreeUri(this, uri)
+                    ?.takeIf { it.isDirectory } ?: error("无法读取所选文件夹")
+                val folderName = rootDocument.name?.takeIf { it.isNotBlank() } ?: "本地网站"
                 val sources = ArrayList<LocalSites.ImportSource>()
                 fun collect(directory: androidx.documentfile.provider.DocumentFile, prefix: String, depth: Int) {
                     if (cancelled.get()) throw java.io.InterruptedIOException("导入已取消")
@@ -3683,11 +3712,11 @@ open class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (dialog.isShowing) dialog.dismiss()
                 result.onSuccess { (site, name) ->
-                    if (cancelled.get() || isDestroyed || isFinishing) {
+                    if (cancelled.get() || isDestroyed || isFinishing || pages.addPage !== page) {
                         discardImport(site)
                         return@onSuccess
                     }
-                    completeImportedSite(site, name, category)
+                    completeImportedSite(site, name, ImportSourceType.DIRECTORY)
                 }.onFailure {
                     if (!isDestroyed && !cancelled.get()) {
                         Toast.makeText(this, "文件夹导入失败 · " + it.localizedMessage, Toast.LENGTH_LONG).show()
@@ -3697,27 +3726,32 @@ open class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun completeImportedSite(site: LocalSites.Imported, name: String, category: String) {
+    private fun completeImportedSite(site: LocalSites.Imported, name: String, source: ImportSourceType) {
         pendingLocalImports.add(site)
-        val rootIndex = site.entries.firstOrNull {
-            '/' !in it && (it.equals("index.html", true) || it.equals("index.htm", true))
-        }
-        val nestedIndex = site.entries.filter {
-            val fileName = it.substringAfterLast('/')
-            fileName.equals("index.html", true) || fileName.equals("index.htm", true)
-        }
-        val entry = rootIndex ?: nestedIndex.singleOrNull() ?: site.entries.singleOrNull()
+        val entry = site.preferredEntry()
         if (entry != null) {
-            finishImport(site, entry, name, category)
+            finishImport(LocalSelection(site, source, name, entry))
         } else {
+            // Cancelling this chooser must leave any previous ready-to-save site intact.
             MalDialog(this).setTitle("选择入口 HTML")
                 .setItems(site.entries.toTypedArray()) { _, index ->
-                    finishImport(site, site.entries[index], name, category)
+                    finishImport(LocalSelection(site, source, name, site.entries[index]))
                 }
                 .setNegativeButton("取消") { _, _ -> discardImport(site) }
                 .setOnCancelListener { discardImport(site) }
                 .show()
         }
+    }
+
+    private fun switchLocalEntry(choice: LocalSelection) {
+        val entries = choice.site.entries
+        MalDialog(this).setTitle("选择入口 HTML")
+            .setItems(entries.toTypedArray()) { _, index ->
+                if (entries[index] != choice.entry && pages.addPage?.draft?.selection === choice) {
+                    finishImport(choice.copy(entry = entries[index]))
+                }
+            }
+            .setNegativeButton("取消", null).show()
     }
 
     private fun discardImport(site: LocalSites.Imported) {
@@ -4066,26 +4100,34 @@ open class MainActivity : AppCompatActivity() {
         return LocalMetadataResult(info.title, bitmap, svg, info)
     }
 
-    private fun finishImport(site: LocalSites.Imported, entry: String, name: String, category: String) {
-        val fallback = name.ifBlank { entry.substringAfterLast('/') }
-        var identity = LocalMetadataResult(fallback, null, null, null)
-        var detectedIcon: Bitmap? = null
-        pages.prepareLocal(entry, fallback, { if (site in pendingLocalImports) discardImport(site) }) { title, chosen ->
-            saveImportedWebsite(site, entry, category, identity, chosen ?: detectedIcon, chosen != null,
-                title.take(160).ifBlank { identity.title })
-        }
+    private fun finishImport(choice: LocalSelection) {
+        val site = choice.site
+        val entry = choice.entry
         if (site !in pendingLocalImports) return
+        val page = pages.addPage ?: run { discardImport(site); return }
+        var identity = LocalMetadataResult(choice.fallback, null, null, null)
+        var detectedIcon: Bitmap? = null
+        // A changed entry in the same folder must also invalidate its old async results.
+        fun current() = !isDestroyed && !isFinishing && pages.addPage === page &&
+            page.draft.selection === choice && site in pendingLocalImports
+
+        page.prepareLocal(choice) { title, category, chosen ->
+            if (current()) saveImportedWebsite(site, entry, category, identity, chosen ?: detectedIcon,
+                chosen != null, title.take(160).ifBlank { identity.title })
+        }
         importWorker.execute {
-            val detected = runCatching { localMetadata(site.folder, entry, fallback) }.getOrNull() ?: return@execute
+            val detected = runCatching { localMetadata(site.folder, entry, choice.fallback) }.getOrNull() ?: return@execute
             runOnUiThread {
-                if (isDestroyed || isFinishing || site !in pendingLocalImports) return@runOnUiThread
+                if (!current()) return@runOnUiThread
                 identity = detected
                 detectedIcon = detected.bitmap
-                pages.suggestLocal(identity.title, detectedIcon)
+                page.suggestLocal(identity.title, detectedIcon)
                 val complete: (Bitmap?) -> Unit = { rendered ->
-                    if (!isFinishing && !isDestroyed && site in pendingLocalImports && rendered != null) {
-                        detectedIcon = rendered
-                        pages.suggestLocal(identity.title, rendered)
+                    runOnUiThread {
+                        if (current() && rendered != null) {
+                            detectedIcon = rendered
+                            page.suggestLocal(identity.title, rendered)
+                        }
                     }
                 }
                 val svg = detected.svgDataUrl
@@ -4177,7 +4219,7 @@ open class MainActivity : AppCompatActivity() {
         val urls = localIndex.all.keys.sortedBy { localIndex.getString(it, "") }
         val labels = listOf("导入本地网页") + urls.map { localIndex.getString(it, "本地网页").orEmpty() }
         MalDialog(this).setTitle("本地网页").setItems(labels.toTypedArray()) { _, i ->
-            if (i == 0) showLocalImportOptions()
+            if (i == 0) pages.addPage?.showSources()
             else {
                 val url = urls[i - 1]
                 val title = localIndex.getString(url, "本地网页").orEmpty()
@@ -4398,5 +4440,17 @@ open class MainActivity : AppCompatActivity() {
         private const val DISPLAY_FULLSCREEN = "fullscreen"
         private const val EXTRA_RENDERER_RECOVERY_URL = "renderer_recovery_url"
         private const val STATE_CURRENT_URL = "state_current_url"
+    }
+}
+
+/** Retain just the draft across rotation, without parceling icons or an entire file list. */
+internal class AddPageRetention : androidx.lifecycle.ViewModel() {
+    var draft: AddDraft? = null
+
+    fun take(): AddDraft? = draft.also { draft = null }
+
+    override fun onCleared() {
+        val folder = draft?.selection?.site?.folder ?: return
+        Thread { folder.deleteRecursively() }.start()
     }
 }
